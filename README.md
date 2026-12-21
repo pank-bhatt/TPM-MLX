@@ -67,9 +67,13 @@
 * **Fast 4-Step Preset (`preset="fast"`):** Auto-attaches LightX2V rank-64 4-step LoRAs (`CFG=1.0`, `shift=5.0`, `~5m 10s` per 52-frame `640×368` clip on Apple Silicon). Set `TPM_LIGHTX2V_LORA_DIR`, `TPM_EXTRA_MODELS_DIRS`, or download `lightx2v/Wan2.2-Distill-Loras` to the Hugging Face cache.
 * **AI Video Director v2:** Style-first prompt ordering, selective `characters` cast-sheet injection, `dramatic_split` / `volumetric_rim` lighting presets, multi-shot chaining (`POST /v1/video/director/chain`), `ffmpeg xfade` transition previews (`POST /v1/video/director/preview_transition`), and per-shot `anchor_image_url` support.
 
-| Origami Phoenix (`5m 09s`, `31.72 GB`) | Alpine Train (`5m 14s`, `31.73 GB`) |
-| :---: | :---: |
-| [![Origami Phoenix](benchmarks/video/origami_phoenix.gif)](benchmarks/video/origami_phoenix.mp4) | [![Alpine Train](benchmarks/video/alpine_train.gif)](benchmarks/video/alpine_train.mp4) |
+**Origami Phoenix** (`5m 09s`, `31.72 GB` peak RAM) — [Download MP4](benchmarks/video/origami_phoenix.mp4)
+
+![Origami Phoenix](benchmarks/video/origami_phoenix.gif)
+
+**Alpine Train** (`5m 14s`, `31.73 GB` peak RAM) — [Download MP4](benchmarks/video/alpine_train.mp4)
+
+![Alpine Train](benchmarks/video/alpine_train.gif)
 
 > See full prompts, settings, and memory optimization breakdown in **[`benchmarks/video/README.md`](benchmarks/video/README.md)**.
 

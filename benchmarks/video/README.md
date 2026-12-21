@@ -2,10 +2,15 @@
 
 All clips below were generated **100% locally on Apple Silicon** using `PocketAiHub/Wan2.2-T2V-A14B-MLX` with `preset="fast"` (dynamic `bf16` merge of LightX2V rank-64 4-step LoRAs, `CFG=1.0`, `shift=5.0`, `640×368`, `52 frames / 3.25s` @ 16 fps) and TPM-MLX's 3-part low-memory pipeline (`bf16` UMT5-XXL, chunked LoRA merge, `256px / 24f` tiled VAE decode).
 
-| Preview | Clip | Generation Time | Peak Unified RAM | Resolution / Frames | MP4 Size |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| ![Origami Phoenix](origami_phoenix.gif) | **Origami Phoenix** (`seed=2027`) | `309.13s` (`5m 09s`) | **`31.72 GB`** | `640×368` · `52f` (`3.25s`) | [origami_phoenix.mp4](origami_phoenix.mp4) (`1.2 MB`) |
-| ![Alpine Train](alpine_train.gif) | **Alpine Train** (`seed=2028`) | `313.93s` (`5m 14s`) | **`31.73 GB`** | `640×368` · `52f` (`3.25s`) | [alpine_train.mp4](alpine_train.mp4) (`2.2 MB`) |
+### Origami Phoenix (`seed=2027`)
+`309.13s` (`5m 09s`) · **`31.72 GB`** peak RAM · `640×368` · `52f` (`3.25s`) · [origami_phoenix.mp4](origami_phoenix.mp4) (`1.2 MB`)
+
+![Origami Phoenix](origami_phoenix.gif)
+
+### Alpine Train (`seed=2028`)
+`313.93s` (`5m 14s`) · **`31.73 GB`** peak RAM · `640×368` · `52f` (`3.25s`) · [alpine_train.mp4](alpine_train.mp4) (`2.2 MB`)
+
+![Alpine Train](alpine_train.gif)
 
 ## Memory Optimization Impact (Same Prompt, Seed & Quality)
 
