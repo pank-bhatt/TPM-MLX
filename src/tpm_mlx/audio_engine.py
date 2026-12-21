@@ -489,3 +489,81 @@ class MLXTTSEngine:
             del old
             reclaim_metal_memory()
             logger.info(f"TTS engine '{self.model_id}' unloaded and Metal cache reclaimed.")
+
+
+class MLXSFXEngine:
+    """Native Apple Silicon SFX & ambient audio generator via mlx-audio music (Stable Audio 3)."""
+
+    DEFAULT_MODEL = "mlx-community/stable-audio-3-small-sfx"
+
+    def __init__(self, model_id: str = DEFAULT_MODEL):
+        self.model_id = model_id
+        self.model: Any = None
+        self.sample_rate: int = 44100
+
+    @property
+    def is_loaded(self) -> bool:
+        return self.model is not None
+
+    def load_pipeline(self, model_id: Optional[str] = None) -> None:
+        from mlx_audio.music import load as load_music_model
+
+        target = model_id or self.model_id
+        if self.model is not None and self.model_id == target:
+            return
+        self.unload()
+        t0 = time.perf_counter()
+        logger.info(f"Loading MLX SFX model '{target}'...")
+        self.model = load_music_model(target)
+        self.model_id = target
+        sr = getattr(self.model, "sample_rate", None)
+        if sr:
+            self.sample_rate = int(sr)
+        logger.info(f"Loaded MLX SFX model '{target}' in {time.perf_counter() - t0:.2f}s (sr={self.sample_rate}Hz).")
+
+    def generate(
+        self,
+        prompt: str,
+        duration: float = 4.0,
+        steps: int = 8,
+        seed: Optional[int] = None,
+        cfg_scale: float = 1.0,
+    ) -> Tuple[np.ndarray, int, float]:
+        if self.model is None:
+            self.load_pipeline(self.model_id)
+        if not prompt or not prompt.strip():
+            raise ValueError("SFX prompt cannot be empty.")
+
+        t0 = time.perf_counter()
+        eff_seed = int(seed) if seed is not None else 0
+        sr = self.sample_rate
+        chunks: List[np.ndarray] = []
+        for res in self.model.generate(
+            text=prompt.strip(),
+            duration=float(duration),
+            steps=int(steps),
+            seed=eff_seed,
+            cfg_scale=float(cfg_scale),
+        ):
+            chunk = getattr(res, "audio", None)
+            if chunk is None:
+                continue
+            chunk_sr = getattr(res, "sample_rate", None)
+            if chunk_sr:
+                sr = int(chunk_sr)
+            arr = np.asarray(chunk, dtype=np.float32)
+            chunks.append(arr)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if not chunks:
+            return np.zeros((0,), dtype=np.float32), sr, round(elapsed_ms, 2)
+        full_pcm = np.concatenate(chunks, axis=0)
+        return full_pcm, sr, round(elapsed_ms, 2)
+
+    def unload(self) -> None:
+        if self.model is not None:
+            old = self.model
+            self.model = None
+            del old
+            reclaim_metal_memory()
+            logger.info(f"SFX engine '{self.model_id}' unloaded and Metal cache reclaimed.")

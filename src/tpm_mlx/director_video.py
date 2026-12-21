@@ -26,6 +26,9 @@ import mlx.core as mx
 from tpm_mlx import state
 from tpm_mlx.schemas.images import ImageGenerationApiRequest
 from tpm_mlx.schemas.video import (
+    AddAudioToVideoRequest,
+    AddAudioToVideoResponse,
+    AudioTrackConfig,
     ChainedDirectorRequest,
     ChainedDirectorResponse,
     ChainedShot,
@@ -66,13 +69,255 @@ TRANSITION_MAP = {
 
 
 def get_video_duration(video_path: Path) -> float:
-    """Probes the precise duration of a video file using ffprobe."""
+    """Probes the precise duration of a video or audio file using ffprobe."""
     cmd = [
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)
     ]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
     return float(res.stdout.strip())
+
+
+def align_frames_to_audio(duration_s: float, fps: int = 16, stride_t: int = 4, min_frames: int = 5, max_frames: int = 320) -> int:
+    """Aligns frame count for a target audio duration to Wan2.2 temporal stride (4n + 1)."""
+    raw = int(round(max(0.25, duration_s) * fps))
+    aligned = max(1, (raw - 1 + stride_t // 2) // stride_t) * stride_t + 1
+    return max(min_frames, min(max_frames, aligned))
+
+
+def _resolve_static_or_local_path(ref: str, static_prefix: str, static_dir: Path) -> Path:
+    """Resolves a /videos/... or /audio/... static URL or local filesystem path safely."""
+    ref_str = (ref or "").strip()
+    if ref_str.startswith(static_prefix):
+        rel = ref_str.removeprefix(static_prefix).lstrip("/")
+        candidate = (static_dir / rel).resolve()
+        if candidate.is_relative_to(static_dir.resolve()) and candidate.is_file():
+            return candidate
+        raise FileNotFoundError(f"Asset not found or access denied: '{ref}'")
+    p = Path(ref_str).expanduser().resolve()
+    if p.is_file():
+        return p
+    alt = (static_dir / ref_str.lstrip("/")).resolve()
+    if alt.is_relative_to(static_dir.resolve()) and alt.is_file():
+        return alt
+    raise FileNotFoundError(f"File not found: '{ref}'")
+
+
+def mux_audio_into_video(
+    video_path: Path,
+    audio_path: Path,
+    out_path: Path,
+    volume: float = 1.0,
+    fade_out_s: float = 0.3,
+) -> Path:
+    """Losslessly muxes audio onto an MP4 video stream (-c:v copy, AAC 192k).
+
+    Pads shorter audio with silence, trims longer audio to the exact video duration,
+    and applies a smooth tail fade-out.
+    """
+    vid_dur = get_video_duration(video_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    filters: List[str] = []
+    if abs(volume - 1.0) > 1e-3:
+        filters.append(f"volume={volume:.3f}")
+    filters.append("apad")
+    if fade_out_s > 0.0 and vid_dur > fade_out_s:
+        fade_start = max(0.0, vid_dur - fade_out_s)
+        filters.append(f"afade=t=out:st={fade_start:.3f}:d={fade_out_s:.3f}")
+
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", str(video_path),
+        "-i", str(audio_path),
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-af", ",".join(filters),
+        "-t", f"{vid_dur:.3f}",
+        "-movflags", "+faststart",
+        str(out_path),
+    ]
+    subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    return out_path
+
+
+NARRATION_STYLE_GUIDES = {
+    "poetic": "Evocative, reflective, restrained. Suggest feeling, memory, or transformation without naming objects literally.",
+    "documentary": "Calm, observant, warm (nature-film tone). Emphasize scale, stillness, or passage of time rather than summarizing the frame.",
+    "cinematic": "Crisp, spare trailer line. Build intrigue, contrast, or momentum in one tight phrase.",
+    "minimal": "Ultra-short whisper of mood — one quiet evocative line, never descriptive.",
+}
+
+
+def estimate_word_budget(duration_s: float, words_per_sec: float = 2.1, min_words: int = 3, max_words: int = 40) -> int:
+    """Computes a safe spoken word count budget so narration breathes naturally within duration_s."""
+    usable = max(0.8, float(duration_s) - 0.35)
+    return max(min_words, min(max_words, int(round(usable * words_per_sec))))
+
+
+async def write_evocative_audio_copy(
+    scene_context: str,
+    duration_s: float,
+    style: str = "poetic",
+    mode: str = "tts",
+) -> str:
+    """Uses the local LLM engine to draft non-literal narration or atmospheric SFX copy."""
+    word_budget = estimate_word_budget(duration_s)
+    tone = NARRATION_STYLE_GUIDES.get(style, NARRATION_STYLE_GUIDES["poetic"])
+
+    if mode == "sfx":
+        system_prompt = (
+            "You are a film sound designer. Given a visual scene description, write ONE concise sound-design prompt "
+            "(12 to 24 words) describing atmosphere, acoustic space, and organic texture — not a literal checklist. "
+            "No quotes, no preamble."
+        )
+        user_prompt = f"Scene: {scene_context}\nMood: {tone}\nDuration: {duration_s:.1f}s"
+    else:
+        system_prompt = (
+            f"You are a film voiceover writer. Given a visual scene, write ONE short spoken line (STRICT MAX {word_budget} words) "
+            "that adds subtext, emotion, or wonder. NEVER literally describe what is visible on screen (avoid alt-text). "
+            "No quotes, no stage directions, no preamble."
+        )
+        user_prompt = f"Scene: {scene_context}\nTone: {tone}\nTarget length: <= {word_budget} words (~{duration_s:.1f}s)"
+
+    llm_eng = getattr(state, "engine", None)
+    if llm_eng is None:
+        raise RuntimeError(
+            "auto_write=True requires a loaded text LLM in state.engine. "
+            "Load an LLM first via POST /v1/load_model or pass an explicit text/prompt."
+        )
+    loop = asyncio.get_running_loop()
+
+    def _gen():
+        prompt_text = f"{system_prompt}\n\n{user_prompt}\nResponse:"
+        with state.active_inference("text"):
+            chunks = list(
+                llm_eng.generate_stream(
+                    prompt_text,
+                    max_tokens=64,
+                    temperature=0.7,
+                    show_reasoning=False,
+                )
+            )
+        return "".join(c if isinstance(c, str) else str(c.get("text", "") if isinstance(c, dict) else c) for c in chunks)
+
+    raw = (await loop.run_in_executor(state.mlx_executor, _gen)).strip()
+    cleaned = raw.splitlines()[0].strip().strip('"\'“”‘’')
+    if mode != "sfx" and cleaned:
+        words = cleaned.split()
+        if len(words) > word_budget:
+            cleaned = " ".join(words[:word_budget]).rstrip(",;:") + "."
+    logger.info(f"Auto-wrote {mode} copy ({style}, budget={word_budget}w): '{cleaned}'")
+    return cleaned
+
+
+async def synthesize_director_audio(
+    cfg: AudioTrackConfig,
+    target_duration_s: Optional[float],
+    out_wav: Path,
+) -> Tuple[Path, float]:
+    """Synthesizes or resolves an audio track according to AudioTrackConfig, then frees GPU memory."""
+    import soundfile as sf
+
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    loop = asyncio.get_running_loop()
+
+    if cfg.mode == "file":
+        if not cfg.audio_path:
+            raise ValueError("audio_path is required when audio_config.mode='file'.")
+        src = _resolve_static_or_local_path(cfg.audio_path, "/audio/", state.audio_dir)
+        dur = get_video_duration(src)
+        return src, dur
+
+    dur_req = float(target_duration_s) if (target_duration_s and target_duration_s > 0) else 4.0
+
+    if cfg.mode == "tts":
+        script = (cfg.text or "").strip()
+        if not script and cfg.auto_write and (cfg.scene_context or "").strip():
+            script = await write_evocative_audio_copy(
+                scene_context=cfg.scene_context.strip(),
+                duration_s=dur_req,
+                style=cfg.narration_style,
+                mode="tts",
+            )
+            cfg.text = script
+        if not script:
+            raise ValueError("text is required when audio_config.mode='tts' (or set auto_write=True with scene_context).")
+        tts_eng = await state.get_or_load_tts_engine(cfg.model)
+        try:
+            def _run_tts():
+                from tpm_mlx.audio_engine import decode_audio_to_pcm16k_sync
+
+                ref_pcm = None
+                voice_val = cfg.voice or "default"
+                if cfg.voice and Path(cfg.voice).expanduser().is_file():
+                    ref_pcm, _ = decode_audio_to_pcm16k_sync(Path(cfg.voice).expanduser().read_bytes(), cfg.voice)
+                    voice_val = "default"
+                with state.active_inference("audio_tts"):
+                    return tts_eng.synthesize(
+                        text=script,
+                        voice=voice_val,
+                        ref_audio=ref_pcm,
+                        exaggeration=float(cfg.exaggeration),
+                    )
+
+            pcm, sr, _ = await loop.run_in_executor(state.mlx_executor, _run_tts)
+            if pcm.size == 0:
+                raise RuntimeError("TTS engine produced empty audio.")
+            sf.write(str(out_wav), pcm, sr, format="WAV", subtype="PCM_16")
+        finally:
+            # Strict memory barrier before video diffusion runs
+            state.unload_tts_engine()
+            reclaim_metal_memory()
+        return out_wav, get_video_duration(out_wav)
+
+    if cfg.mode == "sfx":
+        sfx_prompt = (cfg.prompt or cfg.text or "").strip()
+        if not sfx_prompt and cfg.auto_write and (cfg.scene_context or "").strip():
+            sfx_prompt = await write_evocative_audio_copy(
+                scene_context=cfg.scene_context.strip(),
+                duration_s=dur_req,
+                style=cfg.narration_style,
+                mode="sfx",
+            )
+            cfg.prompt = sfx_prompt
+        if not sfx_prompt:
+            raise ValueError("prompt is required when audio_config.mode='sfx' (or set auto_write=True with scene_context).")
+        sfx_model = cfg.model or "mlx-community/stable-audio-3-small-sfx"
+
+        # Evict heavy engines before loading SFX diffusion model
+        if state.video_engine is not None and state.busy_counts.get("video", 0) == 0:
+            state.unload_video_engine()
+        if state.image_engine is not None and state.busy_counts.get("image", 0) == 0:
+            state.unload_image_engine()
+
+        def _run_sfx():
+            from tpm_mlx.audio_engine import MLXSFXEngine
+
+            eng = MLXSFXEngine(model_id=sfx_model)
+            try:
+                with state.active_inference("audio_tts"):
+                    return eng.generate(
+                        prompt=sfx_prompt,
+                        duration=dur_req,
+                        steps=cfg.steps,
+                        seed=cfg.seed,
+                    )
+            finally:
+                eng.unload()
+                del eng
+                reclaim_metal_memory()
+
+        pcm, sr, _ = await loop.run_in_executor(state.mlx_executor, _run_sfx)
+        if pcm.size == 0:
+            raise RuntimeError("SFX engine produced empty audio.")
+        sf.write(str(out_wav), pcm, sr, format="WAV", subtype="PCM_16")
+        return out_wav, get_video_duration(out_wav)
+
+    raise ValueError(f"Unsupported audio_config.mode: '{cfg.mode}'")
 
 
 def stitch_sequence_with_transitions(
@@ -338,6 +583,25 @@ class SceneDirectorPipeline:
 
         loop = asyncio.get_running_loop()
 
+        # Optional Audio-First Stage (timing="before")
+        audio_cfg = getattr(req, "audio_config", None)
+        if audio_cfg and not audio_cfg.scene_context:
+            audio_cfg.scene_context = req.scene_prompt
+        pre_audio_path: Optional[Path] = None
+        target_num_frames = req.num_frames
+        if audio_cfg and audio_cfg.enabled and audio_cfg.timing == "before":
+            logger.info(f"Audio-First Stage (before video): mode='{audio_cfg.mode}'...")
+            audio_wav = state.audio_dir / f"director_{shot_id}.wav"
+            pre_audio_path, audio_dur = await synthesize_director_audio(
+                audio_cfg,
+                target_duration_s=req.num_frames / max(req.fps, 1),
+                out_wav=audio_wav,
+            )
+            resp.audio_url = f"/audio/{pre_audio_path.name}" if pre_audio_path.parent.resolve() == state.audio_dir.resolve() else None
+            if audio_cfg.fit_video_to_audio and audio_dur > 0:
+                target_num_frames = align_frames_to_audio(audio_dur, fps=req.fps)
+                logger.info(f"fit_video_to_audio: aligned num_frames {req.num_frames} -> {target_num_frames} ({audio_dur:.2f}s audio)")
+
         # Stage 1: Anchor Keyframe Generation
         anchor_image_path = None
         if req.anchor_image_url:
@@ -393,7 +657,7 @@ class SceneDirectorPipeline:
                     model=req.video_model,
                     prompt=treatment.motion_prompt,
                     image_url=str(anchor_image_path),
-                    num_frames=req.num_frames,
+                    num_frames=target_num_frames,
                     fps=req.fps,
                     width=req.width,
                     height=req.height,
@@ -411,10 +675,41 @@ class SceneDirectorPipeline:
         peak_mem = get_active_memory_gb()
 
         video_url = vid_response.data[0].video_url if vid_response.data else None
+
+        # Optional Audio-After Stage (timing="after") or mux pre-generated audio (timing="before")
+        final_audio_path: Optional[Path] = pre_audio_path
+        if audio_cfg and audio_cfg.enabled and video_url:
+            src_vid = state.videos_dir / Path(video_url).name
+            if audio_cfg.timing == "after":
+                logger.info(f"Post-Video Audio Stage (after video): mode='{audio_cfg.mode}'...")
+                state.unload_video_engine()
+                reclaim_metal_memory()
+                vid_dur = get_video_duration(src_vid) if src_vid.exists() else (target_num_frames / max(req.fps, 1))
+                audio_wav = state.audio_dir / f"director_{shot_id}.wav"
+                final_audio_path, _ = await synthesize_director_audio(
+                    audio_cfg,
+                    target_duration_s=vid_dur,
+                    out_wav=audio_wav,
+                )
+                resp.audio_url = f"/audio/{final_audio_path.name}" if final_audio_path.parent.resolve() == state.audio_dir.resolve() else None
+
+            if final_audio_path and final_audio_path.exists() and src_vid.exists():
+                muxed_name = f"av_{src_vid.name}"
+                muxed_path = state.videos_dir / muxed_name
+                mux_audio_into_video(
+                    src_vid,
+                    final_audio_path,
+                    muxed_path,
+                    volume=audio_cfg.volume,
+                    fade_out_s=audio_cfg.fade_out_s,
+                )
+                video_url = f"/videos/{muxed_name}"
+                resp.has_audio = True
+
         metrics = VideoMetrics(
             generation_time_s=round(elapsed, 2),
             fps_generated=round(fps_gen, 2),
-            total_frames=req.num_frames,
+            total_frames=target_num_frames,
             peak_memory_gb=round(peak_mem, 2),
             resolution=f"{req.width}x{req.height}",
         )
@@ -454,6 +749,25 @@ class SceneDirectorPipeline:
         logger.info(f"Executing AI Director Chained Sequence '{chain_id}' ({total_shots} shots, concept='{req.narrative_concept}')...")
 
         loop = asyncio.get_running_loop()
+
+        # Optional master Audio-First Stage (timing="before")
+        master_audio_cfg = getattr(req, "audio_config", None)
+        if master_audio_cfg and not master_audio_cfg.scene_context:
+            master_audio_cfg.scene_context = req.narrative_concept + ". " + " | ".join(s.prompt for s in req.shots)
+        pre_master_audio: Optional[Path] = None
+        master_audio_url: Optional[str] = None
+        if master_audio_cfg and master_audio_cfg.enabled and master_audio_cfg.timing == "before":
+            logger.info(f"Chained Audio-First Stage (before video): mode='{master_audio_cfg.mode}'...")
+            total_planned_dur = sum(s.duration_s for s in req.shots)
+            wav_path = state.audio_dir / f"chain_{chain_id}.wav"
+            pre_master_audio, _ = await synthesize_director_audio(
+                master_audio_cfg,
+                target_duration_s=total_planned_dur,
+                out_wav=wav_path,
+            )
+            if pre_master_audio.parent.resolve() == state.audio_dir.resolve():
+                master_audio_url = f"/audio/{pre_master_audio.name}"
+
         vid_engine = await state.get_or_load_video_engine(req.model)
 
         shot_results: List[ChainedShotResult] = []
@@ -578,6 +892,38 @@ class SceneDirectorPipeline:
             fps=req.fps,
         )
 
+        # Optional master Audio-After Stage (timing="after") or mux pre-generated audio (timing="before")
+        final_master_url = f"/videos/{master_name}"
+        master_has_audio = False
+        final_master_audio: Optional[Path] = pre_master_audio
+        if master_audio_cfg and master_audio_cfg.enabled and master_mp4_path.exists():
+            if master_audio_cfg.timing == "after":
+                logger.info(f"Chained Post-Video Audio Stage (after video): mode='{master_audio_cfg.mode}'...")
+                state.unload_video_engine()
+                reclaim_metal_memory()
+                master_dur = get_video_duration(master_mp4_path)
+                wav_path = state.audio_dir / f"chain_{chain_id}.wav"
+                final_master_audio, _ = await synthesize_director_audio(
+                    master_audio_cfg,
+                    target_duration_s=master_dur,
+                    out_wav=wav_path,
+                )
+                if final_master_audio.parent.resolve() == state.audio_dir.resolve():
+                    master_audio_url = f"/audio/{final_master_audio.name}"
+
+            if final_master_audio and final_master_audio.exists():
+                av_master_name = f"av_{master_name}"
+                av_master_path = state.videos_dir / av_master_name
+                mux_audio_into_video(
+                    master_mp4_path,
+                    final_master_audio,
+                    av_master_path,
+                    volume=master_audio_cfg.volume,
+                    fade_out_s=master_audio_cfg.fade_out_s,
+                )
+                final_master_url = f"/videos/{av_master_name}"
+                master_has_audio = True
+
         total_elapsed = time.perf_counter() - t_start
         total_frames_all = sum(s.total_frames for s in shot_results)
         total_dur_all = round(total_frames_all / req.fps, 2)
@@ -599,7 +945,9 @@ class SceneDirectorPipeline:
             task_id=chain_id,
             status="completed",
             narrative_concept=req.narrative_concept,
-            master_video_url=f"/videos/{master_name}",
+            master_video_url=final_master_url,
+            audio_url=master_audio_url,
+            has_audio=master_has_audio,
             total_duration_s=total_dur_all,
             total_frames=total_frames_all,
             shots=shot_results,
@@ -688,5 +1036,41 @@ class SceneDirectorPipeline:
             duration_s=round(total_dur, 2),
             total_frames=total_frames,
             rendering_time_ms=render_ms,
+        )
+
+    async def add_audio_to_video(
+        self,
+        req: AddAudioToVideoRequest,
+    ) -> AddAudioToVideoResponse:
+        """Generates (or resolves) an audio track and muxes it losslessly onto an existing video."""
+        t0 = time.perf_counter()
+        vid_path = _resolve_static_or_local_path(req.video_path, "/videos/", state.videos_dir)
+        vid_dur = get_video_duration(vid_path)
+
+        stem = req.output_name or f"av_{vid_path.stem}_{uuid.uuid4().hex[:6]}"
+        audio_wav = state.audio_dir / f"{stem}.wav"
+        out_mp4 = state.videos_dir / f"{stem}.mp4"
+
+        audio_path, audio_dur = await synthesize_director_audio(
+            req.audio_config,
+            target_duration_s=vid_dur,
+            out_wav=audio_wav,
+        )
+        mux_audio_into_video(
+            vid_path,
+            audio_path,
+            out_mp4,
+            volume=req.audio_config.volume,
+            fade_out_s=req.audio_config.fade_out_s,
+        )
+        elapsed_s = round(time.perf_counter() - t0, 2)
+        return AddAudioToVideoResponse(
+            output_video_url=f"/videos/{out_mp4.name}",
+            audio_url=f"/audio/{audio_path.name}" if audio_path.parent.resolve() == state.audio_dir.resolve() else str(audio_path),
+            mode=req.audio_config.mode,
+            video_duration_s=round(vid_dur, 2),
+            audio_duration_s=round(audio_dur, 2),
+            processing_time_s=elapsed_s,
+            generated_text=(req.audio_config.text if req.audio_config.mode == "tts" else req.audio_config.prompt),
         )
 

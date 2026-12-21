@@ -320,3 +320,171 @@ def test_transition_preview_endpoint(tmp_path):
     assert data["rendering_time_ms"] > 0
 
 
+def test_director_audio_before_and_after_and_endpoint(tmp_path):
+    """Validates align_frames_to_audio, timing='before'/'after' orchestration, and /director/add_audio."""
+    import asyncio
+    import numpy as np
+    import soundfile as sf
+    import subprocess
+    from tpm_mlx.director_video import align_frames_to_audio, mux_audio_into_video, get_video_duration
+    from tpm_mlx.schemas.video import AudioTrackConfig
+
+    # 1. Temporal stride alignment (4n + 1)
+    assert align_frames_to_audio(3.0, fps=16) == 49
+    assert align_frames_to_audio(3.25, fps=16) == 53
+    assert align_frames_to_audio(0.1, fps=16) == 5
+
+    # 2. Real tiny synthetic MP4 + WAV mux test (lossless -c:v copy + AAC)
+    tiny_mp4 = tmp_path / "tiny.mp4"
+    tiny_wav = tmp_path / "tiny.wav"
+    out_mp4 = tmp_path / "out_av.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=160x160:d=1.0:r=16",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(tiny_mp4),
+        ],
+        check=True,
+    )
+    t = np.linspace(0, 0.8, int(16000 * 0.8), endpoint=False)
+    tone = (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    sf.write(str(tiny_wav), tone, 16000, format="WAV", subtype="PCM_16")
+
+    mux_audio_into_video(tiny_mp4, tiny_wav, out_mp4, volume=1.0, fade_out_s=0.1)
+    assert out_mp4.exists() and out_mp4.stat().st_size > 0
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", str(out_mp4)],
+        stdout=subprocess.PIPE, text=True, check=True,
+    )
+    assert probe.stdout.strip() == "aac"
+    assert abs(get_video_duration(out_mp4) - get_video_duration(tiny_mp4)) < 0.15
+
+    # 3. API endpoint /v1/video/director/add_audio with mode="file"
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/video/director/add_audio",
+        json={
+            "video_path": str(tiny_mp4),
+            "audio_config": {"mode": "file", "audio_path": str(tiny_wav), "fade_out_s": 0.1},
+            "output_name": "test_add_audio_unit",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["output_video_url"] == "/videos/test_add_audio_unit.mp4"
+    assert body["mode"] == "file"
+    created_mp4 = state.videos_dir / "test_add_audio_unit.mp4"
+    assert created_mp4.exists()
+    created_mp4.unlink()
+
+    # 4. Missing file -> 404, missing text for TTS -> 422
+    miss = client.post(
+        "/v1/video/director/add_audio",
+        json={"video_path": str(tmp_path / "does_not_exist.mp4"), "audio_config": {"mode": "file", "audio_path": str(tiny_wav)}},
+    )
+    assert miss.status_code == 404
+    bad_tts = client.post(
+        "/v1/video/director/add_audio",
+        json={"video_path": str(tiny_mp4), "audio_config": {"mode": "tts", "text": ""}},
+    )
+    assert bad_tts.status_code == 422
+
+    # 5. SceneDirector timing='before' with fit_video_to_audio=True
+    mock_img = MagicMock()
+    mock_img.generate.side_effect = lambda **kw: Path(kw["output_path"]).write_bytes(b"png")
+    mock_vid = MagicMock()
+    mock_vid.generate.side_effect = lambda v_req, task_id=None: (
+        (state.videos_dir / "mock_av_scene.mp4").write_bytes(tiny_mp4.read_bytes()) and None
+    ) or VideoGenerationResponse(
+        created=0,
+        data=[VideoItem(video_url="/videos/mock_av_scene.mp4")],
+        tpm_metrics=VideoMetrics(generation_time_s=1.0, fps_generated=16.0, total_frames=v_req.num_frames, peak_memory_gb=4.0, resolution="160x160"),
+    )
+
+    pipeline = SceneDirectorPipeline()
+    call_order = []
+
+    async def _fake_synth(cfg, target_duration_s, out_wav):
+        call_order.append("audio")
+        out_wav.write_bytes(tiny_wav.read_bytes())
+        return out_wav, 2.0  # -> 2.0 * 16 = 32 -> 33 (4*8+1)
+
+    with patch("tpm_mlx.director_video.synthesize_director_audio", new=_fake_synth), \
+         patch("tpm_mlx.state.get_or_load_image_engine", new=AsyncMock(return_value=mock_img)), \
+         patch("tpm_mlx.state.get_or_load_video_engine", new=AsyncMock(side_effect=lambda *a: call_order.append("video") or mock_vid)), \
+         patch("tpm_mlx.state.unload_image_engine"):
+        req = SceneDirectorRequest(
+            scene_prompt="Alpine train",
+            num_frames=49,
+            fps=16,
+            width=160,
+            height=160,
+            audio_config=AudioTrackConfig(mode="tts", timing="before", text="Hello", fit_video_to_audio=True),
+        )
+        res = asyncio.run(pipeline.execute_scene(req, task_id="av_before_test"))
+
+    assert call_order == ["audio", "video"]
+    assert res.has_audio is True
+    assert res.video_url == "/videos/av_mock_av_scene.mp4"
+    assert res.tpm_metrics.total_frames == 33
+    for p in [state.videos_dir / "mock_av_scene.mp4", state.videos_dir / "av_mock_av_scene.mp4", state.audio_dir / "director_av_before_test.wav"]:
+        if p.exists():
+            p.unlink()
+
+
+def test_evocative_audio_copy_and_exaggeration_forwarding(tmp_path):
+    """Validates word-budget calculation, non-literal LLM copy writing, and TTS exaggeration forwarding."""
+    import asyncio
+    import numpy as np
+    from tpm_mlx.director_video import (
+        estimate_word_budget,
+        synthesize_director_audio,
+        write_evocative_audio_copy,
+    )
+    from tpm_mlx.schemas.video import AudioTrackConfig
+
+    assert estimate_word_budget(3.25) == 6
+    assert estimate_word_budget(1.0) == 3
+    assert estimate_word_budget(10.0) == 20
+
+    mock_llm = MagicMock()
+    mock_llm.generate_stream.return_value = iter(['"Some things are never meant to stay folded in stillness tonight."'])
+
+    with patch.object(state, "engine", mock_llm):
+        line = asyncio.run(
+            write_evocative_audio_copy(
+                scene_context="Glowing origami phoenix rising from desk",
+                duration_s=3.25,
+                style="poetic",
+                mode="tts",
+            )
+        )
+    # Quotes stripped and strictly capped to 6 words for 3.25s
+    assert not line.startswith('"')
+    assert len(line.split()) <= 6
+    sent_prompt = mock_llm.generate_stream.call_args.args[0]
+    assert "NEVER literally describe" in sent_prompt
+
+    # Verify exaggeration is forwarded to TTS engine
+    captured_tts_kwargs = {}
+    mock_tts = MagicMock()
+
+    def _fake_synth(**kwargs):
+        captured_tts_kwargs.update(kwargs)
+        return np.zeros((2400,), dtype=np.float32), 24000, 10.0
+
+    mock_tts.synthesize.side_effect = _fake_synth
+    out_wav = tmp_path / "exag_test.wav"
+    cfg = AudioTrackConfig(
+        mode="tts",
+        text="Evening arrives slowly.",
+        exaggeration=0.45,
+    )
+    with patch("tpm_mlx.state.get_or_load_tts_engine", new=AsyncMock(return_value=mock_tts)), \
+         patch("tpm_mlx.state.unload_tts_engine"):
+        asyncio.run(synthesize_director_audio(cfg, target_duration_s=3.25, out_wav=out_wav))
+
+    assert captured_tts_kwargs["exaggeration"] == 0.45
+    assert captured_tts_kwargs["text"] == "Evening arrives slowly."
+
+

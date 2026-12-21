@@ -10,6 +10,8 @@ from fastapi.responses import JSONResponse
 
 from tpm_mlx import state
 from tpm_mlx.schemas.video import (
+    AddAudioToVideoRequest,
+    AddAudioToVideoResponse,
     ChainedDirectorRequest,
     ChainedDirectorResponse,
     CinematographyConfig,
@@ -338,4 +340,18 @@ async def preview_transition(req: TransitionPreviewRequest) -> TransitionPreview
     except Exception as e:
         logger.error(f"Transition preview failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Transition preview failed: {str(e)}")
+
+
+@router.post("/director/add_audio", response_model=AddAudioToVideoResponse)
+async def add_audio_to_video(req: AddAudioToVideoRequest) -> AddAudioToVideoResponse:
+    """Generates (TTS/SFX) or resolves audio and muxes it losslessly onto an existing video."""
+    try:
+        return await DIRECTOR_PIPELINE.add_audio_to_video(req)
+    except FileNotFoundError as fnf:
+        raise HTTPException(status_code=404, detail=str(fnf))
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Add audio to video failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Add audio failed: {str(e)}")
 

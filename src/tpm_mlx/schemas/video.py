@@ -1,6 +1,6 @@
 """Pydantic schemas for Video Generation and AI Video Director endpoints."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -163,6 +163,71 @@ class VideoTaskStatus(BaseModel):
 # AI Video Director & Cinematographer Schemas
 # ---------------------------------------------------------------------------
 
+class AudioTrackConfig(BaseModel):
+    """Optional audio/SFX/narration track configuration for AI Video Director."""
+
+    enabled: bool = Field(default=True, description="Enable audio track generation/muxing")
+    mode: Literal["tts", "sfx", "file"] = Field(
+        default="tts",
+        description="Audio source: 'tts' (Chatterbox/Kokoro), 'sfx' (Stable Audio 3 SFX/music), or 'file' (existing audio)",
+    )
+    timing: Literal["before", "after"] = Field(
+        default="after",
+        description="When to generate audio relative to video: 'before' (audio-first) or 'after' (video-first)",
+    )
+    text: Optional[str] = Field(default=None, description="Narration script for mode='tts'")
+    prompt: Optional[str] = Field(default=None, description="SFX or ambience prompt for mode='sfx'")
+    audio_path: Optional[str] = Field(default=None, description="Local path or /audio/ URL for mode='file'")
+    model: Optional[str] = Field(default=None, description="Optional TTS or SFX model repo override")
+    voice: Optional[str] = Field(default=None, description="Optional voice preset or reference audio path")
+    exaggeration: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=2.0,
+        description="TTS expressiveness/cadence (0.1=calm/flat, 0.35-0.55=warm storytelling)",
+    )
+    auto_write: bool = Field(
+        default=False,
+        description="Use local LLM to write non-literal narration/SFX copy from the scene prompt",
+    )
+    narration_style: Literal["poetic", "documentary", "cinematic", "minimal"] = Field(
+        default="poetic",
+        description="Tone for auto-written voiceover when auto_write=True",
+    )
+    scene_context: Optional[str] = Field(
+        default=None,
+        description="Visual scene context for auto_write (auto-populated by Director endpoints)",
+    )
+    steps: int = Field(default=8, ge=1, le=50, description="Diffusion steps for mode='sfx'")
+    seed: Optional[int] = Field(default=None, description="Optional deterministic seed for audio generation")
+    volume: float = Field(default=1.0, ge=0.0, le=3.0, description="Audio gain multiplier when muxing")
+    fade_out_s: float = Field(default=0.3, ge=0.0, le=3.0, description="Smooth tail fade-out duration in seconds")
+    fit_video_to_audio: bool = Field(
+        default=False,
+        description="When timing='before', auto-size video num_frames to match the audio duration (4n+1 stride)",
+    )
+
+
+class AddAudioToVideoRequest(BaseModel):
+    """Request payload for POST /v1/video/director/add_audio."""
+
+    video_path: str = Field(..., description="Existing video path or /videos/... URL")
+    audio_config: AudioTrackConfig = Field(..., description="Audio track generation or mux configuration")
+    output_name: Optional[str] = Field(default=None, description="Optional output filename stem")
+
+
+class AddAudioToVideoResponse(BaseModel):
+    """Response payload for POST /v1/video/director/add_audio."""
+
+    output_video_url: str
+    audio_url: str
+    mode: str
+    video_duration_s: float
+    audio_duration_s: float
+    processing_time_s: float
+    generated_text: Optional[str] = None
+
+
 class CinematographyConfig(BaseModel):
     """Cinematographic optical and movement controls."""
 
@@ -231,6 +296,10 @@ class SceneDirectorRequest(BaseModel):
         default=None,
         description="Optional existing image URL to bypass Stage 1 and animate directly",
     )
+    audio_config: Optional[AudioTrackConfig] = Field(
+        default=None,
+        description="Optional narration, SFX, or custom audio track orchestrated before or after video",
+    )
 
 
 class SceneDirectorResponse(BaseModel):
@@ -243,6 +312,8 @@ class SceneDirectorResponse(BaseModel):
     director_treatment: DirectorTreatment
     anchor_image_url: Optional[str] = None
     video_url: Optional[str] = None
+    audio_url: Optional[str] = None
+    has_audio: bool = False
     tpm_metrics: Optional[VideoMetrics] = None
     progress: float = 0.0
     error: Optional[str] = None
@@ -268,6 +339,10 @@ class ChainedShot(BaseModel):
     anchor_image_url: Optional[str] = Field(
         default=None,
         description="Optional verified keyframe image path or URL for two-stage Anchor Image -> I2V on this shot",
+    )
+    audio_config: Optional[AudioTrackConfig] = Field(
+        default=None,
+        description="Optional per-shot audio/narration/SFX configuration",
     )
 
 
@@ -300,6 +375,10 @@ class ChainedDirectorRequest(BaseModel):
     loras_high: Optional[List[Dict[str, Any]]] = Field(default=None)
     loras_low: Optional[List[Dict[str, Any]]] = Field(default=None)
     audio: bool = Field(default=True)
+    audio_config: Optional[AudioTrackConfig] = Field(
+        default=None,
+        description="Optional master narration, SFX, or custom audio track orchestrated before or after stitching",
+    )
     crossfade_duration_s: float = Field(default=0.5, description="Crossfade duration if transitions use crossfade")
     seed: Optional[int] = Field(default=None)
     async_mode: bool = Field(default=False)
@@ -325,6 +404,8 @@ class ChainedDirectorResponse(BaseModel):
     status: str = Field(..., description="'completed', 'processing', 'failed'")
     narrative_concept: str
     master_video_url: Optional[str] = None
+    audio_url: Optional[str] = None
+    has_audio: bool = False
     total_duration_s: float = 0.0
     total_frames: int = 0
     shots: List[ChainedShotResult] = []
