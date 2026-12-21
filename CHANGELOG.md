@@ -4,6 +4,35 @@ All notable changes to **TPM-MLX** are documented in this file.
 
 ---
 
+## [0.7.0] - 2026-12-21
+
+### 🎬 Native Video Engine, Wan2.2-14B Dual-Model MoE & AI Video Director v2
+- **Wan2.2-14B Dual-Model Pipeline (`src/tpm_mlx/diffusion_video/wan22_pipeline.py`):** Native MLX sequential execution across high-noise and low-noise 14B MoE experts with explicit memory barriers (`0.01–0.02 GB` active between stages), offline `common/tokenizer.json` loading, resolution-aware flow-matching `shift` (`5.0` for `<=480p`, `12.0` for `720p+`), and mask-blended I2V conditioning.
+- **3-Part Peak RAM Optimization (−46.5%):**
+  - Native `bf16` UMT5-XXL text encoder (keeping `T5Attention` softmax in `float32`) — Phase 1 dropped from `34.09 GB` / `8.04s` to **`11.96 GB` / `4.86–5.04s`**.
+  - Low-memory `load_wan_model()` releasing raw safetensors dicts before `mx.eval` and running chunked LoRA merging (`40` modules/chunk) — Stage 2A/2B dropped from `38.53 GB` to **`31.60–31.73 GB`**.
+  - Explicit `256px / 24f` spatial-temporal tiled VAE decoding (`float32` weights preserved, zero tiling seams) — overall peak dropped from **`59.32 GB` → `31.73 GB`** with slightly faster total wall time (`~309–314s` for 52 frames @ `640×368`).
+- **`preset="fast"` Dynamic `bf16` LoRA Merge:** Automatically resolves and attaches the LightX2V 4-step rank-64 LoRA pair (`CFG=1.0`, `shift=5.0`, `steps=4`) via portable `resolve_lightx2v_lora_pair()` (`TPM_LIGHTX2V_LORA_DIR`, `TPM_EXTRA_MODELS_DIRS`, or HF cache) with no hardcoded local paths.
+- **Multi-Engine Dispatch & LTX-2 Wrapper (`engine_video.py`, `ltx2_pipeline.py`):** Supports Wan2.2-14B, Wan2.1/Phantom-Wan, FastFrames-S, and LTX-2 wrapper routing; added `video` optional dependency extra (`mlx-video`, `imageio`, `imageio-ffmpeg`, `ftfy`).
+- **AI Video Director v2 (`director_video.py`, `schemas/video.py`):** Added multi-shot chaining (`POST /v1/video/director/chain`), `ffmpeg xfade` stitching + transition preview (`POST /v1/video/director/preview_transition`), `continuity_with_previous` gating, `master_metrics.peak_memory_gb` rollup, `dramatic_split` & `volumetric_rim` lighting presets, warnings on unknown cinematography keys, style-first `compose_chained_shot_prompt()`, selective `characters` cast-sheet injection, and per-shot `anchor_image_url` override.
+- **Web Playground Controls:** Added Speed / Quality Preset selector (`Fast 4-Step` default) in `playground.html`, `api.js`, and `app.js`.
+
+### 🎙️ Native Audio Subsystem (STT / TTS / Multimodal Audio)
+- **OpenAI-Compatible Audio Endpoints (`routes/audio.py`, `audio_engine.py`, `schemas/audio.py`):** Added `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech` (`wav`/`mp3`/`pcm`/`flac`/`opus`), `/v1/audio/models/load`, and `/v1/audio/models/unload` powered by `mlx-audio` (`[audio]` extra).
+- **Whisper STT & Chatterbox/Kokoro TTS:** Automatic fallback to OpenAI `WhisperProcessor` for legacy MLX Whisper repos, explicit 16 kHz reference-audio conversion, and async decoding with upload size guards.
+- **Multimodal Audio Chat & Coexistence Policy:** Extended `vlm.py`, `engine.py`, `routes/chat.py`, and `state.py` so STT/TTS coexist with LLMs/embeddings and evict cleanly on Image/3D/Video loads or idle timeout. Added `--stt-model` and `--tts-model` CLI flags.
+
+### 🏷️ Daemon Process Naming, Monitoring & External Model Discovery
+- **Process Titles (`setproctitle` + `pthread_setname_np`):** Live titles formatted as `tpm-mlx:{port} [loaded_models]` updated dynamically on load/unload.
+- **Monitoring CLI & API:** Added `tpm ps` in `cli.py` and `GET /v1/status` in `routes/models.py`.
+- **Opt-In Extra Model Directories:** Added `TPM_EXTRA_MODELS_DIRS` scanning with `source` and `local_path` metadata exposed via `GET /v1/models`.
+
+### 🧪 Testing & Hygiene
+- Added `.gitignore` coverage for `src/tpm_mlx/static/audio/**`.
+- Added unit/integration test suites (`test_audio.py`, `test_daemon_process_naming.py`, `test_video_engine.py`, `test_wan22_pipeline.py`, `test_video_upgrades.py`, `test_video_director.py`), mocked `DIRECTOR_PIPELINE` endpoints so bare `pytest` completes fast offline, and added `scripts/run_benchmarks.sh`.
+
+---
+
 ## [0.6.0] - 2026-10-31
 
 ### 🧊 Hunyuan3D-2.1 Native Apple Silicon 3D Generation Subsystem

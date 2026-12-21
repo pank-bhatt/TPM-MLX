@@ -21,6 +21,26 @@ from tpm_mlx.schemas.threed import (
     ThreeDModelItem,
     ThreeDGenerationResponse,
 )
+from tpm_mlx.schemas.video import (
+    VideoGenerationRequest,
+    VideoMetrics,
+    VideoItem,
+    VideoGenerationResponse,
+    VideoTaskStatus,
+    ChainedShot,
+    ChainedDirectorRequest,
+    ChainedShotResult,
+    ChainedDirectorResponse,
+    TransitionPreviewRequest,
+    TransitionPreviewResponse,
+)
+from tpm_mlx.schemas.audio import (
+    TranscriptionSegment,
+    TranscriptionResponse,
+    SpeechRequest,
+    LoadAudioModelRequest,
+    UnloadAudioModelRequest,
+)
 
 __all__ = [
     "ChatMessage",
@@ -39,4 +59,20 @@ __all__ = [
     "ThreeDMetrics",
     "ThreeDModelItem",
     "ThreeDGenerationResponse",
+    "VideoGenerationRequest",
+    "VideoMetrics",
+    "VideoItem",
+    "VideoGenerationResponse",
+    "VideoTaskStatus",
+    "ChainedShot",
+    "ChainedDirectorRequest",
+    "ChainedShotResult",
+    "ChainedDirectorResponse",
+    "TransitionPreviewRequest",
+    "TransitionPreviewResponse",
+    "TranscriptionSegment",
+    "TranscriptionResponse",
+    "SpeechRequest",
+    "LoadAudioModelRequest",
+    "UnloadAudioModelRequest",
 ]

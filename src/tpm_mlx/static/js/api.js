@@ -111,6 +111,86 @@ export async function generate3DApi(payload) {
 }
 
 /**
+ * Generates an MP4 video via FastFrames-S MLX.
+ * @param {object} payload
+ * @returns {Promise<any>}
+ */
+export async function generateVideoApi(payload) {
+    const resp = await fetch(`${API_URL}/v1/video/generations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+    });
+    if (!resp.ok) {
+        const errObj = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
+        throw new Error(errObj.detail || "Video generation failed");
+    }
+    return await resp.json();
+}
+
+/**
+ * Polls status of an async video task.
+ * @param {string} taskId
+ * @returns {Promise<any>}
+ */
+export async function getVideoTaskApi(taskId) {
+    const resp = await fetch(`${API_URL}/v1/video/tasks/${taskId}`);
+    if (!resp.ok) {
+        throw new Error(`Failed to fetch video task: HTTP ${resp.status}`);
+    }
+    return await resp.json();
+}
+
+/**
+ * Generates an orchestrated two-stage scene via AI Video Director.
+ * @param {object} payload
+ * @returns {Promise<any>}
+ */
+export async function generateDirectorSceneApi(payload) {
+    const resp = await fetch(`${API_URL}/v1/video/director/scene?async=true`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+    });
+    if (!resp.ok) {
+        const errObj = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
+        throw new Error(errObj.detail || "Scene Director failed");
+    }
+    return await resp.json();
+}
+
+/**
+ * Polls status of an async Director task.
+ * @param {string} taskId
+ * @returns {Promise<any>}
+ */
+export async function getDirectorTaskApi(taskId) {
+    const resp = await fetch(`${API_URL}/v1/video/director/tasks/${taskId}`);
+    if (!resp.ok) {
+        throw new Error(`Failed to fetch director task: HTTP ${resp.status}`);
+    }
+    return await resp.json();
+}
+
+/**
+ * Previews Director and Cinematographer breakdown for a scene.
+ * @param {object} payload
+ * @returns {Promise<any>}
+ */
+export async function planDirectorSceneApi(payload) {
+    const resp = await fetch(`${API_URL}/v1/video/director/plan`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+    });
+    if (!resp.ok) {
+        const errObj = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
+        throw new Error(errObj.detail || "Director plan failed");
+    }
+    return await resp.json();
+}
+
+/**
  * Streams chat completion chunks via SSE reader.
  * @param {object} payload
  * @param {function(string): void} onDelta

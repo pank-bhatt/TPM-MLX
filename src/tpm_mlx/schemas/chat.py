@@ -4,6 +4,29 @@ from typing import List, Dict, Any, Union, Optional
 from pydantic import BaseModel, Field
 
 
+class FunctionCall(BaseModel):
+    name: str
+    arguments: str
+
+
+class ToolCall(BaseModel):
+    id: str
+    type: str = "function"
+    function: FunctionCall
+
+
+class FunctionCallChunk(BaseModel):
+    name: Optional[str] = None
+    arguments: Optional[str] = None
+
+
+class ToolCallChunk(BaseModel):
+    index: int = 0
+    id: Optional[str] = None
+    type: str = "function"
+    function: FunctionCallChunk
+
+
 class ChatMessage(BaseModel):
     model_config = {"extra": "allow"}
 

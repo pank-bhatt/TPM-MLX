@@ -7,22 +7,91 @@ speculative token acceptance statistics, reasoning <think> flags, and multimodal
 """
 
 import os
+import re
 import json
 import time
 import uuid
 import asyncio
 import threading
 import logging
+from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 
 from tpm_mlx import state
 from tpm_mlx.schemas.chat import ChatCompletionRequest
-from tpm_mlx.vlm import extract_text_and_images
+from tpm_mlx.vlm import extract_multimodal_inputs
 from tpm_mlx.utils import apply_chat_template_fallback, get_active_memory_gb
 
 logger = logging.getLogger("tpm-mlx.routes.chat")
 router = APIRouter(prefix="/v1", tags=["chat"])
+
+
+def parse_model_tool_calls(text: str) -> List[Dict[str, Any]]:
+    """
+    Extracts structured tool calls from model output supporting Qwen, Nemotron, Hermes, and XML formats.
+    Returns list of dicts: [{"id": "call_...", "type": "function", "function": {"name": "...", "arguments": "{...}"}}]
+    """
+    calls = []
+
+    # 1. Nemotron/Bolt syntax: <|tool_call>call: "name", "args": {...}}<|tool_end|>
+    p1 = re.finditer(r'<\|tool_call>call:\s*["\']([^"\']+)["\'],\s*"args":\s*(\{.*?\})\}?<\|tool_end\|>', text, re.DOTALL)
+    for m in p1:
+        name = m.group(1).strip()
+        raw_args = m.group(2).strip()
+        call_id = f"call_{uuid.uuid4().hex[:8]}"
+        calls.append({
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": raw_args
+            }
+        })
+
+    # 2. Standard XML tag syntax: <tool_call>...</tool_call>
+    p2 = re.finditer(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL)
+    for m in p2:
+        raw_content = m.group(1).strip()
+        try:
+            parsed = json.loads(raw_content)
+            if isinstance(parsed, dict):
+                t_name = parsed.get("name") or parsed.get("tool")
+                t_args = parsed.get("arguments") or parsed.get("parameters") or parsed.get("args") or {}
+                call_id = f"call_{uuid.uuid4().hex[:8]}"
+                calls.append({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": t_name,
+                        "arguments": json.dumps(t_args) if isinstance(t_args, dict) else str(t_args)
+                    }
+                })
+        except Exception:
+            continue
+
+    # 3. Markdown code block fallback: ```tool_call\n{...}\n```
+    p3 = re.finditer(r'```(?:tool_call|json)\s*\n(\s*\{.*?"(?:name|tool)"\s*:.*?\})\s*```', text, re.DOTALL)
+    for m in p3:
+        raw_content = m.group(1).strip()
+        try:
+            parsed = json.loads(raw_content)
+            if isinstance(parsed, dict) and ("name" in parsed or "tool" in parsed):
+                t_name = parsed.get("name") or parsed.get("tool")
+                t_args = parsed.get("arguments") or parsed.get("parameters") or parsed.get("args") or {}
+                call_id = f"call_{uuid.uuid4().hex[:8]}"
+                calls.append({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": t_name,
+                        "arguments": json.dumps(t_args) if isinstance(t_args, dict) else str(t_args)
+                    }
+                })
+        except Exception:
+            continue
+
+    return calls
 
 
 @router.post("/chat/completions")
@@ -55,12 +124,18 @@ async def chat_completions(req: ChatCompletionRequest):
         # On-Demand Auto-Loading: if no engine is active and not loading, auto-load designated model
         if current_engine is None:
             target_model = None
-            if req.model and req.model.strip() and req.model.strip().lower() not in ("default", "model", "auto"):
-                target_model = req.model.strip()
+            alias_names = {"default", "model", "auto", "fast", "heavy", "clinical", "tpm-mlx", "llm", "chat"}
+            req_model_clean = req.model.strip() if (req.model and req.model.strip()) else ""
+
+            # If explicit repo path or local directory provided and not a tier alias
+            if req_model_clean and req_model_clean.lower() not in alias_names and ("/" in req_model_clean or os.path.exists(req_model_clean)):
+                target_model = req_model_clean
             elif os.environ.get("TPM_STANDBY_MODEL"):
                 target_model = os.environ.get("TPM_STANDBY_MODEL")
             elif os.environ.get("TPM_DEFAULT_MODEL") and os.environ.get("TPM_DEFAULT_MODEL").lower() not in ("none", "null", ""):
                 target_model = os.environ.get("TPM_DEFAULT_MODEL")
+            elif req_model_clean and req_model_clean.lower() not in alias_names:
+                target_model = req_model_clean
 
             if target_model:
                 logger.info(f"On-Demand Activation: Auto-loading '{target_model}' for chat completion...")
@@ -106,10 +181,13 @@ async def chat_completions(req: ChatCompletionRequest):
     else:
         show_reasoning = os.environ.get("TPM_DEFAULT_REASONING", "False").lower() == "true"
 
-    # Standard OpenAI Chat template format mapping with multimodal image extraction
-    formatted_messages, images = extract_text_and_images(req.messages)
+    # Standard OpenAI Chat template format mapping with multimodal image/audio extraction
+    formatted_messages, images, audios = extract_multimodal_inputs(req.messages)
     last_msg = formatted_messages[-1].get("content", "") if formatted_messages else ""
-    logger.info(f"Chat completion request: model={req.model}, msgs_count={len(formatted_messages)}, images_count={len(images)}, last_msg={last_msg[:120]!r}")
+    logger.info(
+        f"Chat completion request: model={req.model}, msgs_count={len(formatted_messages)}, "
+        f"images_count={len(images)}, audios_count={len(audios)}, last_msg={last_msg[:120]!r}"
+    )
 
     try:
         if hasattr(current_engine, "processor") and hasattr(current_engine.processor, "apply_chat_template"):
@@ -126,6 +204,7 @@ async def chat_completions(req: ChatCompletionRequest):
                 cfg,
                 formatted_messages,
                 num_images=len(images) if images else 0,
+                num_audios=len(audios) if audios else 0,
                 **kwargs
             )
             if prompt.endswith("<tool_response|>"):
@@ -166,6 +245,7 @@ async def chat_completions(req: ChatCompletionRequest):
                             temperature=req.temperature,
                             show_reasoning=show_reasoning,
                             images=images if images else None,
+                            audios=audios if audios else None,
                         ):
                             if cancel_event.is_set():
                                 logger.info("Stream generation aborted: client disconnected.")
@@ -188,6 +268,7 @@ async def chat_completions(req: ChatCompletionRequest):
             ttft = 0.0
             start_time = time.perf_counter()
             metrics_sent = False
+            accumulated_stream_text = ""
 
             try:
                 while True:
@@ -195,6 +276,14 @@ async def chat_completions(req: ChatCompletionRequest):
                     if item is None:
                         # Finalize stream and emit metrics chunk if not already sent
                         if not metrics_sent and completion_tokens_count > 0:
+                            detected_tools = parse_model_tool_calls(accumulated_stream_text) if req.tools else []
+                            finish_res = "tool_calls" if detected_tools else "stop"
+                            delta_payload = {}
+                            if detected_tools:
+                                delta_payload["tool_calls"] = [
+                                    {"index": idx, "id": tc["id"], "type": "function", "function": tc["function"]}
+                                    for idx, tc in enumerate(detected_tools)
+                                ]
                             final_chunk = {
                                 "id": chat_id,
                                 "object": "chat.completion.chunk",
@@ -203,8 +292,8 @@ async def chat_completions(req: ChatCompletionRequest):
                                 "choices": [
                                     {
                                         "index": 0,
-                                        "delta": {},
-                                        "finish_reason": "stop"
+                                        "delta": delta_payload,
+                                        "finish_reason": finish_res
                                     }
                                 ],
                                 "usage": {
@@ -238,9 +327,23 @@ async def chat_completions(req: ChatCompletionRequest):
                     generation_tps = item.generation_tps
                     prompt_tps = item.prompt_tps
                     peak_mem = item.peak_memory
+                    if item.text:
+                        accumulated_stream_text += item.text
 
                     if ttft == 0.0 and (completion_tokens_count > 0 or bool(item.text)):
                         ttft = max((time.perf_counter() - start_time) * 1000.0, 1.0)
+
+                    finish_r = item.finish_reason
+                    delta_content: Dict[str, Any] = {"content": item.text}
+
+                    if finish_r is not None and req.tools:
+                        detected_tools = parse_model_tool_calls(accumulated_stream_text)
+                        if detected_tools:
+                            finish_r = "tool_calls"
+                            delta_content["tool_calls"] = [
+                                {"index": idx, "id": tc["id"], "type": "function", "function": tc["function"]}
+                                for idx, tc in enumerate(detected_tools)
+                            ]
 
                     chunk = {
                         "id": chat_id,
@@ -250,8 +353,8 @@ async def chat_completions(req: ChatCompletionRequest):
                         "choices": [
                             {
                                 "index": 0,
-                                "delta": {"content": item.text},
-                                "finish_reason": item.finish_reason
+                                "delta": delta_content,
+                                "finish_reason": finish_r
                             }
                         ]
                     }
@@ -294,6 +397,7 @@ async def chat_completions(req: ChatCompletionRequest):
                     temperature=req.temperature,
                     show_reasoning=show_reasoning,
                     images=images if images else None,
+                    audios=audios if audios else None,
                 ):
                     responses.append(response)
                 return responses
@@ -310,6 +414,15 @@ async def chat_completions(req: ChatCompletionRequest):
         last_resp = responses[-1]
         ttft_ms = (last_resp.prompt_tokens / max(last_resp.prompt_tps, 1e-6) * 1000.0) if last_resp.prompt_tps > 0 else 1.0
 
+        detected_tools = parse_model_tool_calls(full_text) if req.tools else []
+        finish_res = "tool_calls" if detected_tools else (last_resp.finish_reason or "stop")
+        msg_payload: Dict[str, Any] = {
+            "role": "assistant",
+            "content": full_text
+        }
+        if detected_tools:
+            msg_payload["tool_calls"] = detected_tools
+
         response_json = {
             "id": chat_id,
             "object": "chat.completion",
@@ -318,11 +431,8 @@ async def chat_completions(req: ChatCompletionRequest):
             "choices": [
                 {
                     "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": full_text
-                    },
-                    "finish_reason": last_resp.finish_reason or "stop"
+                    "message": msg_payload,
+                    "finish_reason": finish_res
                 }
             ],
             "usage": {

@@ -34,6 +34,21 @@ KNOWN_3D_MODELS = [
     "dgrauet/hunyuan3d-2.1-mlx",
 ]
 
+KNOWN_VIDEO_MODELS = [
+    "PocketAiHub/Wan2.2-T2V-A14B-MLX",
+    "Lightricks/LTX-2",
+    "apple/FastFrames-S",
+]
+
+KNOWN_STT_MODELS = [
+    "mlx-community/whisper-large-v3-turbo",
+    "mlx-community/whisper-small-mlx",
+]
+
+KNOWN_TTS_MODELS = [
+    "mlx-community/chatterbox-multilingual-v3",
+]
+
 
 @router.get("/models")
 async def list_models():
@@ -43,9 +58,10 @@ async def list_models():
     data = []
     seen_ids = set()
 
-    # 1. Add currently loaded text/vision LLM, image model, or 3D model if available
-    is_curr_3d = state.is_3d_repo(state.loaded_model_id) if state.loaded_model_id else False
-    is_curr_img = (not is_curr_3d) and (state.is_image_repo(state.loaded_model_id) if state.loaded_model_id else False)
+    # 1. Add currently loaded text/vision LLM, image, 3D, or video model if available
+    is_curr_video = state.is_video_repo(state.loaded_model_id) if state.loaded_model_id else False
+    is_curr_3d = (not is_curr_video) and (state.is_3d_repo(state.loaded_model_id) if state.loaded_model_id else False)
+    is_curr_img = (not is_curr_video) and (not is_curr_3d) and (state.is_image_repo(state.loaded_model_id) if state.loaded_model_id else False)
     if state.loaded_model_id:
         seen_ids.add(state.loaded_model_id)
         data.append({
@@ -54,16 +70,17 @@ async def list_models():
             "created": int(time.time()),
             "owned_by": "tpm-mlx",
             "active": True,
-            "active_type": "3d" if is_curr_3d else ("image" if is_curr_img else "llm"),
+            "active_type": "video" if is_curr_video else ("3d" if is_curr_3d else ("image" if is_curr_img else "llm")),
             "is_draft": False,
             "is_image": is_curr_img,
             "is_3d": is_curr_3d,
-            "backend": "3d" if is_curr_3d else ("image" if is_curr_img else getattr(state.engine, "backend", "llm")),
+            "is_video": is_curr_video,
+            "backend": "video" if is_curr_video else ("3d" if is_curr_3d else ("image" if is_curr_img else getattr(state.engine, "backend", "llm"))),
             "max_kv_size": getattr(state.engine, "max_kv_size", state.default_max_kv_size),
-            "speculation_mode": "none" if (is_curr_img or is_curr_3d) else getattr(state.engine, "speculation_mode", "none"),
-            "has_mtp": False if (is_curr_img or is_curr_3d) else getattr(state.engine, "has_mtp", False),
-            "num_draft_tokens": 0 if (is_curr_img or is_curr_3d) else getattr(state.engine, "num_draft_tokens", 0),
-            "draft_model": None if (is_curr_img or is_curr_3d) else state.loaded_draft_model_id,
+            "speculation_mode": "none" if (is_curr_img or is_curr_3d or is_curr_video) else getattr(state.engine, "speculation_mode", "none"),
+            "has_mtp": False if (is_curr_img or is_curr_3d or is_curr_video) else getattr(state.engine, "has_mtp", False),
+            "num_draft_tokens": 0 if (is_curr_img or is_curr_3d or is_curr_video) else getattr(state.engine, "num_draft_tokens", 0),
+            "draft_model": None if (is_curr_img or is_curr_3d or is_curr_video) else state.loaded_draft_model_id,
             "status": "ready",
         })
 
@@ -104,6 +121,48 @@ async def list_models():
                 "status": "ready",
             })
 
+    # Active Audio STT model if loaded
+    if getattr(state, "stt_engine", None) is not None and getattr(state, "loaded_stt_model_id", None):
+        if state.loaded_stt_model_id not in seen_ids:
+            seen_ids.add(state.loaded_stt_model_id)
+            data.append({
+                "id": state.loaded_stt_model_id,
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "tpm-mlx",
+                "active": True,
+                "active_type": "audio_stt",
+                "is_draft": False,
+                "is_image": False,
+                "is_3d": False,
+                "is_video": False,
+                "is_audio": True,
+                "audio_type": "stt",
+                "backend": "mlx-audio-stt",
+                "status": "ready",
+            })
+
+    # Active Audio TTS model if loaded
+    if getattr(state, "tts_engine", None) is not None and getattr(state, "loaded_tts_model_id", None):
+        if state.loaded_tts_model_id not in seen_ids:
+            seen_ids.add(state.loaded_tts_model_id)
+            data.append({
+                "id": state.loaded_tts_model_id,
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "tpm-mlx",
+                "active": True,
+                "active_type": "audio_tts",
+                "is_draft": False,
+                "is_image": False,
+                "is_3d": False,
+                "is_video": False,
+                "is_audio": True,
+                "audio_type": "tts",
+                "backend": "mlx-audio-tts",
+                "status": "ready",
+            })
+
     # If a model is currently in-flight loading
     if state.is_loading and state.loading_model_id and state.loading_model_id not in seen_ids:
         seen_ids.add(state.loading_model_id)
@@ -120,8 +179,8 @@ async def list_models():
             "status": "loading",
         })
 
-    # 2. Retrieve verified cached models on disk
-    cached = get_cached_models()
+    # 2. Retrieve verified cached models on disk (offloaded from event loop)
+    cached = await asyncio.to_thread(get_cached_models)
     for item in cached:
         repo_id = item["repo_id"]
         if repo_id in seen_ids:
@@ -134,23 +193,42 @@ async def list_models():
         is_active_image = bool(is_curr_img and state.loaded_model_id and repo_id == state.loaded_model_id)
         is_3d = item.get("is_3d", False)
         is_active_3d = bool(getattr(state, "three_d_engine", None) is not None and repo_id == getattr(state, "loaded_3d_model_id", None))
+        is_video = item.get("is_video", False)
+        is_active_video = bool(getattr(state, "video_engine", None) is not None and repo_id == getattr(state, "loaded_video_model_id", None))
         is_embedding = item.get("is_embedding", False)
         is_active_emb = bool(getattr(state, "embedding_engine", None) is not None and repo_id == getattr(state, "loaded_embedding_model_id", None))
+        is_audio = item.get("is_audio", False)
+        audio_type = item.get("audio_type")
+        is_active_stt = bool(getattr(state, "stt_engine", None) is not None and repo_id == getattr(state, "loaded_stt_model_id", None))
+        is_active_tts = bool(getattr(state, "tts_engine", None) is not None and repo_id == getattr(state, "loaded_tts_model_id", None))
+        is_item_active = is_active_image or is_active_draft or is_active_emb or is_active_3d or is_active_video or is_active_stt or is_active_tts
 
         data.append({
             "id": repo_id,
             "object": "model",
             "created": int(item["last_modified"]),
             "owned_by": "huggingface",
-            "active": is_active_image or is_active_draft or is_active_emb or is_active_3d,
-            "active_type": "3d" if is_active_3d else ("embedding" if is_active_emb else ("image" if is_active_image else ("draft" if is_active_draft else None))),
+            "active": is_item_active,
+            "active_type": (
+                "audio_stt" if is_active_stt
+                else ("audio_tts" if is_active_tts
+                else ("video" if is_active_video
+                else ("3d" if is_active_3d
+                else ("embedding" if is_active_emb
+                else ("image" if is_active_image
+                else ("draft" if is_active_draft else None))))))
+            ),
             "is_draft": item.get("is_draft", False),
             "is_image": item.get("is_image", False),
             "is_3d": is_3d,
-            "is_embedding": is_embedding,
+            "is_video": is_video,
+            "is_audio": is_audio,
+            "audio_type": audio_type,
             "size_bytes": item.get("size_on_disk", 0),
             "arch": item.get("arch", ""),
-            "status": "ready" if (is_active_image or is_active_draft or is_active_emb or is_active_3d) else "cached",
+            "source": item.get("source", "hf_cache"),
+            "local_path": item.get("local_path"),
+            "status": "ready" if is_item_active else "cached",
         })
 
     loading_elapsed = round(time.time() - state.loading_start_time, 1) if (state.is_loading and state.loading_start_time) else None
@@ -159,18 +237,21 @@ async def list_models():
         "object": "list",
         "data": data,
         "active_model": state.loaded_model_id,
-        "active_draft_model": None if (is_curr_img or is_curr_3d) else state.loaded_draft_model_id,
+        "active_draft_model": None if (is_curr_img or is_curr_3d or is_curr_video) else state.loaded_draft_model_id,
         "active_image_model": state.loaded_model_id if is_curr_img else state.loaded_image_model_id,
         "active_embedding_model": getattr(state, "loaded_embedding_model_id", None),
         "active_3d_model": state.loaded_model_id if is_curr_3d else getattr(state, "loaded_3d_model_id", None),
-        "speculation_mode": "none" if (is_curr_img or is_curr_3d) else (getattr(state.engine, "speculation_mode", "none") if state.engine else "none"),
-        "has_mtp": False if (is_curr_img or is_curr_3d) else (getattr(state.engine, "has_mtp", False) if state.engine else False),
-        "num_draft_tokens": 0 if (is_curr_img or is_curr_3d) else (getattr(state.engine, "num_draft_tokens", 0) if state.engine else 0),
-        "backend": "3d" if is_curr_3d else ("image" if is_curr_img else (getattr(state.engine, "backend", "llm") if state.engine else "llm")),
+        "active_video_model": state.loaded_model_id if is_curr_video else getattr(state, "loaded_video_model_id", None),
+        "active_audio_stt_model": getattr(state, "loaded_stt_model_id", None),
+        "active_audio_tts_model": getattr(state, "loaded_tts_model_id", None),
+        "speculation_mode": "none" if (is_curr_img or is_curr_3d or is_curr_video) else (getattr(state.engine, "speculation_mode", "none") if state.engine else "none"),
+        "has_mtp": False if (is_curr_img or is_curr_3d or is_curr_video) else (getattr(state.engine, "has_mtp", False) if state.engine else False),
+        "num_draft_tokens": 0 if (is_curr_img or is_curr_3d or is_curr_video) else (getattr(state.engine, "num_draft_tokens", 0) if state.engine else 0),
+        "backend": "video" if is_curr_video else ("3d" if is_curr_3d else ("image" if is_curr_img else (getattr(state.engine, "backend", "llm") if state.engine else "llm"))),
         "is_loading": state.is_loading,
         "loading_model": state.loading_model_id if state.is_loading else None,
         "loading_elapsed_s": loading_elapsed,
-        "status": "loading" if state.is_loading else ("ready" if (state.engine or (is_curr_img and state.image_engine) or (is_curr_3d and state.three_d_engine)) else "idle"),
+        "status": "loading" if state.is_loading else ("ready" if (state.engine or (is_curr_img and state.image_engine) or (is_curr_3d and state.three_d_engine) or (is_curr_video and state.video_engine)) else "idle"),
         "is_standby": os.environ.get("TPM_STANDBY_MODE") == "True",
         "standby_model": os.environ.get("TPM_STANDBY_MODEL"),
         "active_memory_gb": round(get_active_memory_gb(), 2),
@@ -188,6 +269,8 @@ async def load_model_endpoint(req: LoadModelRequest):
     if req.model.strip().lower() in ("none", "null", "unload"):
         state.unload_text_engine()
         state.unload_image_engine()
+        state.unload_3d_engine()
+        state.unload_video_engine()
         return {
             "status": "success",
             "message": "Unloaded all engines from Unified Memory",
@@ -198,6 +281,28 @@ async def load_model_endpoint(req: LoadModelRequest):
             "has_mtp": False,
             "num_draft_tokens": 0,
             "is_image": False,
+            "is_3d": False,
+            "is_video": False,
+            "is_loading": False,
+            "active_memory_gb": round(get_active_memory_gb(), 2),
+        }
+
+    if state.is_video_repo(req.model):
+        await state.get_or_load_video_engine(req.model)
+        state.loaded_model_id = req.model
+        state.loaded_draft_model_id = None
+        return {
+            "status": "success",
+            "message": f"Successfully loaded Video model {req.model}",
+            "model": req.model,
+            "draft_model": None,
+            "backend": "video",
+            "speculation_mode": "none",
+            "has_mtp": False,
+            "num_draft_tokens": 0,
+            "is_image": False,
+            "is_3d": False,
+            "is_video": True,
             "is_loading": False,
             "active_memory_gb": round(get_active_memory_gb(), 2),
         }
@@ -247,7 +352,7 @@ async def load_model_endpoint(req: LoadModelRequest):
         clean_base = req.model.lower().replace("-4bit", "").replace("-8bit", "").replace("-bf16", "").replace("-fp16", "").replace("-it", "")
         clean_base_tag = clean_base.split("/")[-1]
         candidates = []
-        for m in get_cached_models():
+        for m in await asyncio.to_thread(get_cached_models):
             if m.get("is_draft"):
                 m_id = m["repo_id"]
                 m_lower = m_id.lower()
@@ -362,6 +467,20 @@ async def unload_models_endpoint(req: Optional[dict] = None):
             await loop.run_in_executor(state.mlx_executor, state.unload_embedding_engine)
             unloaded.append("embedding")
 
+    if modality in ("all", "audio", "stt") and state.stt_engine is not None:
+        if state.busy_counts.get("audio_stt", 0) > 0:
+            raise HTTPException(status_code=409, detail="Cannot unload STT engine while transcription is actively running.")
+        async with state.stt_loading_lock:
+            await loop.run_in_executor(state.mlx_executor, state.unload_stt_engine)
+            unloaded.append("stt")
+
+    if modality in ("all", "audio", "tts") and state.tts_engine is not None:
+        if state.busy_counts.get("audio_tts", 0) > 0:
+            raise HTTPException(status_code=409, detail="Cannot unload TTS engine while speech synthesis is actively running.")
+        async with state.tts_loading_lock:
+            await loop.run_in_executor(state.mlx_executor, state.unload_tts_engine)
+            unloaded.append("tts")
+
     final_mem = get_active_memory_gb()
     freed_gb = max(0.0, initial_mem - final_mem)
 
@@ -372,3 +491,29 @@ async def unload_models_endpoint(req: Optional[dict] = None):
         "active_memory_gb": round(final_mem, 2),
         "freed_memory_gb": round(freed_gb, 2),
     })
+
+
+@router.get("/status")
+async def get_daemon_status():
+    """Returns server port, PID, process title, loaded models, and active Unified Memory."""
+    from tpm_mlx.utils import update_process_title
+    port = int(os.environ.get("TPM_PORT", "2505"))
+    active_models = {
+        "text": state.loaded_model_id,
+        "image": getattr(state.image_engine, "model_name", None) if state.image_engine else None,
+        "video": getattr(state.video_engine, "model_id", None) if state.video_engine else None,
+        "3d": getattr(state.three_d_engine, "model_name", None) if state.three_d_engine else None,
+        "embedding": getattr(state.embedding_engine, "model_path", None) if state.embedding_engine else None,
+        "stt": getattr(state, "loaded_stt_model_id", None) if state.stt_engine else None,
+        "tts": getattr(state, "loaded_tts_model_id", None) if state.tts_engine else None,
+    }
+    cur_title = update_process_title(port=port)
+    return JSONResponse(content={
+        "status": "healthy",
+        "port": port,
+        "pid": os.getpid(),
+        "process_title": cur_title,
+        "active_models": active_models,
+        "active_memory_gb": round(get_active_memory_gb(), 2),
+    })
+

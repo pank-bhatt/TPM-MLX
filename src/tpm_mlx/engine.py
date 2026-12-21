@@ -186,7 +186,7 @@ class MLXEngine:
             return "vlm"
         if any("vision" in a or "vlm" in a or "visual" in a or "llava" in a or "pixtral" in a for a in archs):
             return "vlm"
-        if "vision_config" in config:
+        if "vision_config" in config or "audio_config" in config:
             return "vlm"
         return "llm"
 
@@ -427,6 +427,7 @@ class MLXEngine:
         max_tokens: int = 4096,
         temperature: float = 0.0,
         images: Optional[List[Any]] = None,
+        audios: Optional[List[Any]] = None,
     ) -> Generator[GenerationResponse, None, None]:
         """Runs streaming VLM generation using mlx-vlm."""
         from mlx_vlm.generate import stream_generate as vlm_stream_generate
@@ -434,17 +435,19 @@ class MLXEngine:
         
         # Apply model chat template if string prompt and not already templated
         formatted_prompt = prompt
-        if isinstance(prompt, str) and any(tag in prompt for tag in ("<|im_start|>", "<|start_header_id|>", "<start_of_turn>", "<|turn>", "<bos>", "<|tool>", "<|image|>", "<|channel>")):
+        if isinstance(prompt, str) and any(tag in prompt for tag in ("<|im_start|>", "<|start_header_id|>", "<start_of_turn>", "<|turn>", "<bos>", "<|tool>", "<|image|>", "<|audio|>", "<|channel>")):
             formatted_prompt = prompt
         elif hasattr(self, "processor") and hasattr(self.processor, "apply_chat_template"):
             try:
                 cfg = getattr(self.model, "config", self.config)
+                n_img = len(images) if images else 0
+                n_aud = len(audios) if audios else 0
                 if self.backend == "bonsai2" or (isinstance(cfg, dict) and cfg.get("model_type") == "prism_hadamard_qwen35") or getattr(cfg, "model_type", None) == "prism_hadamard_qwen35":
                     from tpm_mlx.bonsai2 import chat_config
                     c = chat_config(self.config if isinstance(self.config, dict) else cfg)
-                    formatted_prompt = apply_chat_template(self.processor, c, prompt, num_images=len(images) if images else 0)
+                    formatted_prompt = apply_chat_template(self.processor, c, prompt, num_images=n_img, num_audios=n_aud)
                 else:
-                    formatted_prompt = apply_chat_template(self.processor, cfg, prompt, num_images=len(images) if images else 0)
+                    formatted_prompt = apply_chat_template(self.processor, cfg, prompt, num_images=n_img, num_audios=n_aud)
             except Exception as e:
                 logger.debug(f"apply_chat_template fallback: {e}")
                 formatted_prompt = prompt
@@ -459,8 +462,11 @@ class MLXEngine:
 
         if images:
             gen_kwargs["image"] = images
+        if audios:
+            gen_kwargs["audio"] = audios
             
-        if self.draft_model is not None:
+        # Bypass speculative draft_model on audio inputs to avoid mlx_vlm drafter crashes during audio prefill
+        if self.draft_model is not None and not audios:
             gen_kwargs["draft_model"] = self.draft_model
             gen_kwargs["draft_kind"] = getattr(self, "draft_kind", "mtp")
             gen_kwargs["draft_block_size"] = self.num_draft_tokens
@@ -500,6 +506,7 @@ class MLXEngine:
         temperature: float = 0.0,
         show_reasoning: bool = False,
         images: Optional[List[Any]] = None,
+        audios: Optional[List[Any]] = None,
     ) -> Generator[GenerationResponse, None, None]:
         """
         A streaming generator wrapping speculative / standard generation with PreAllocatedKVCache
@@ -517,6 +524,7 @@ class MLXEngine:
                 max_tokens=max_tokens,
                 temperature=temperature,
                 images=images,
+                audios=audios,
             )
             if show_reasoning:
                 yield from self._normalize_reasoning(raw_stream)

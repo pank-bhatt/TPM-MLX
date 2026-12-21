@@ -37,14 +37,39 @@ def main():
 @click.option("--num-draft-tokens", type=int, default=None, help="Number of speculative tokens to draft per step")
 @click.option("--reasoning/--no-reasoning", default=False, help="Toggle whether the server outputs <think> blocks by default (default: False)")
 @click.option("--image-model", type=str, default=None, help="Optional image generation model to preload (default: None)")
-@click.option("--no-llm", is_flag=True, default=False, help="Run without loading a text LLM (pure image generation / minimal VRAM mode)")
+@click.option("--video-model", type=str, default=None, help="Optional video generation model to preload (e.g. apple/FastFrames-S, PocketAiHub/Wan2.2-T2V-A14B-MLX)")
+@click.option("--3d-model", "three_d_model", type=str, default=None, help="Optional 3D mesh synthesis model to preload (e.g. tencent/Hunyuan3D-2)")
+@click.option("--stt-model", type=str, default=None, help="Optional Audio STT model to preload (e.g. mlx-community/whisper-large-v3-turbo)")
+@click.option("--tts-model", type=str, default=None, help="Optional Audio TTS model to preload (e.g. mlx-community/chatterbox-multilingual-v3)")
+@click.option("--no-llm", is_flag=True, default=False, help="Run without loading a text LLM (pure image/video generation / minimal VRAM mode)")
 @click.option("--standby", is_flag=True, default=False, help="Start in zero-VRAM standby mode and load model on-demand upon first request")
 @click.option("--idle-timeout", type=int, default=300, help="Idle timeout in seconds before unloader evicts inactive models (default: 300; 0 to disable)")
-def serve(model: str, draft_model: Optional[str], port: int, host: str, max_kv_size: int, mtp: bool, num_draft_tokens: Optional[int], reasoning: bool, image_model: Optional[str], no_llm: bool, standby: bool, idle_timeout: int):
+def serve(
+    model: str,
+    draft_model: Optional[str],
+    port: int,
+    host: str,
+    max_kv_size: int,
+    mtp: bool,
+    num_draft_tokens: Optional[int],
+    reasoning: bool,
+    image_model: Optional[str],
+    video_model: Optional[str],
+    three_d_model: Optional[str],
+    stt_model: Optional[str],
+    tts_model: Optional[str],
+    no_llm: bool,
+    standby: bool,
+    idle_timeout: int,
+):
     """Starts the FastAPI OpenAI-compatible server and Web Playground."""
     logger.info(f"Starting TPM-MLX REST server on http://{host}:{port}/")
+    os.environ["TPM_PORT"] = str(port)
+    from tpm_mlx.utils import update_process_title
+    update_process_title(port=port, extra="starting")
     
     # Store settings in environment variables for server startup loading
+
     if standby:
         logger.info(f"Standby Mode: Server starting with zero active VRAM. '{model}' will load on-demand.")
         os.environ["TPM_STANDBY_MODE"] = "True"
@@ -89,7 +114,29 @@ def serve(model: str, draft_model: Optional[str], port: int, host: str, max_kv_s
     else:
         os.environ.pop("TPM_DEFAULT_IMAGE_MODEL", None)
 
+    if video_model:
+        os.environ["TPM_DEFAULT_VIDEO_MODEL"] = video_model
+    else:
+        os.environ.pop("TPM_DEFAULT_VIDEO_MODEL", None)
+
+    if three_d_model:
+        os.environ["TPM_DEFAULT_3D_MODEL"] = three_d_model
+    else:
+        os.environ.pop("TPM_DEFAULT_3D_MODEL", None)
+
+    if stt_model:
+        os.environ["TPM_DEFAULT_STT_MODEL"] = stt_model
+    else:
+        os.environ.pop("TPM_DEFAULT_STT_MODEL", None)
+
+    if tts_model:
+        os.environ["TPM_DEFAULT_TTS_MODEL"] = tts_model
+    else:
+        os.environ.pop("TPM_DEFAULT_TTS_MODEL", None)
+
+
     os.environ["TPM_IDLE_TIMEOUT"] = str(idle_timeout)
+    os.environ["TPM_IDLE_TIMEOUT_TEXT"] = str(idle_timeout)
     
     # Run Uvicorn ASGI server
     uvicorn.run("tpm_mlx.server:app", host=host, port=port, reload=False)
@@ -365,5 +412,87 @@ def generate_3d_cli(
     )
 
 
+@main.command(name="ps")
+@click.option("--json", "json_output", is_flag=True, default=False, help="Output process listing in JSON format")
+def list_running_processes(json_output: bool):
+    """Lists all running TPM-MLX server daemons, ports, models, and memory."""
+    import subprocess
+    import json
+    import urllib.request
+
+    try:
+        ps_out = subprocess.check_output(["ps", "-eo", "pid,command"], text=True)
+    except Exception as e:
+        click.echo(click.style(f"Error querying process table: {e}", fg="red"), err=True)
+        return
+
+    instances = []
+    for line in ps_out.splitlines():
+        line_clean = line.strip()
+        if "tpm-mlx:" in line_clean and "grep" not in line_clean and "ps -eo" not in line_clean:
+            parts = line_clean.split(None, 1)
+            if len(parts) == 2:
+                pid = int(parts[0])
+                cmd = parts[1]
+                port = None
+                try:
+                    port_str = cmd.split("tpm-mlx:")[1].split()[0].split("[")[0].strip()
+                    port = int(port_str)
+                except Exception:
+                    pass
+
+                model_str = "unknown"
+                if "[" in cmd and "]" in cmd:
+                    model_str = cmd.split("[")[1].split("]")[0]
+
+                # Query HTTP /v1/status if available
+                status_info = {"status": "running", "active_memory_gb": "N/A"}
+                if port:
+                    try:
+                        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/status")
+                        with urllib.request.urlopen(req, timeout=0.5) as resp:
+                            if resp.status == 200:
+                                data = json.loads(resp.read().decode())
+                                status_info["status"] = "healthy"
+                                status_info["active_memory_gb"] = f"{data.get('active_memory_gb', 0.0):.2f} GB"
+                                if "process_title" in data:
+                                    cmd = data["process_title"]
+                    except Exception:
+                        pass
+
+                instances.append({
+                    "pid": pid,
+                    "port": port,
+                    "command": cmd,
+                    "models": model_str,
+                    "status": status_info["status"],
+                    "memory": status_info["active_memory_gb"],
+                })
+
+    if json_output:
+        click.echo(json.dumps(instances, indent=2))
+        return
+
+    if not instances:
+        click.echo(click.style("No active TPM-MLX server daemons found.", fg="yellow"))
+        return
+
+    click.echo(click.style("\n=== Active TPM-MLX Server Daemons ===", fg="cyan", bold=True))
+    header = f"{'PID':<8} {'PORT':<8} {'STATUS':<10} {'MEMORY':<12} {'ACTIVE MODELS'}"
+    click.echo(click.style(header, bold=True))
+    click.echo("-" * 75)
+    for inst in instances:
+        color = "green" if inst["status"] == "healthy" else "yellow"
+        click.echo(
+            f"{inst['pid']:<8} "
+            f"{str(inst['port']) if inst['port'] else 'N/A':<8} "
+            f"{click.style(inst['status'], fg=color):<19} "
+            f"{inst['memory']:<12} "
+            f"{inst['models']}"
+        )
+    click.echo("")
+
+
 if __name__ == "__main__":
     main()
+

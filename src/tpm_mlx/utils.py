@@ -67,6 +67,72 @@ def get_logger(name: str) -> logging.Logger:
     return logging.getLogger(f"tpm-mlx.{name}")
 
 
+def set_process_title(title: str) -> None:
+    """Sets the OS process title and pthread name so ps, top, and Activity Monitor show it."""
+    try:
+        import setproctitle
+        setproctitle.setproctitle(title)
+    except Exception:
+        pass
+
+    try:
+        import ctypes
+        import ctypes.util
+        lib = ctypes.CDLL(ctypes.util.find_library("c"))
+        name_bytes = title[:63].encode("utf-8")
+        lib.pthread_setname_np(name_bytes)
+    except Exception:
+        pass
+
+
+def update_process_title(
+    port: Optional[Union[int, str]] = None,
+    extra: Optional[str] = None,
+    models: Optional[List[str]] = None,
+) -> str:
+    """Computes and updates the process title with port and loaded model descriptors.
+
+    Format: tpm-mlx:{port} [{model_descriptors}]
+    Example: tpm-mlx:2505 [vid:Wan2.2-T2V-A14B-MLX]
+    """
+    p = port or os.environ.get("TPM_PORT", "2505")
+    if models is None:
+        try:
+            from tpm_mlx import state
+            active_models = []
+            if getattr(state, "loaded_model_id", None):
+                m_name = state.loaded_model_id.split("/")[-1]
+                active_models.append(f"llm:{m_name}")
+            if getattr(state, "image_engine", None) and getattr(state.image_engine, "model_name", None):
+                m_name = getattr(state.image_engine, "model_name", "loaded").split("/")[-1]
+                active_models.append(f"img:{m_name}")
+            if getattr(state, "video_engine", None) and getattr(state.video_engine, "model_id", None):
+                m_name = getattr(state.video_engine, "model_id", "loaded").split("/")[-1]
+                active_models.append(f"vid:{m_name}")
+            if getattr(state, "three_d_engine", None) and getattr(state.three_d_engine, "model_name", None):
+                m_name = getattr(state.three_d_engine, "model_name", "loaded").split("/")[-1]
+                active_models.append(f"3d:{m_name}")
+            if getattr(state, "stt_engine", None) and getattr(state, "loaded_stt_model_id", None):
+                m_name = state.loaded_stt_model_id.split("/")[-1]
+                active_models.append(f"stt:{m_name}")
+            if getattr(state, "tts_engine", None) and getattr(state, "loaded_tts_model_id", None):
+                m_name = state.loaded_tts_model_id.split("/")[-1]
+                active_models.append(f"tts:{m_name}")
+        except Exception:
+            active_models = []
+    else:
+        active_models = models
+
+    status_str = ", ".join(active_models) if active_models else "idle"
+    if extra:
+        status_str = f"{status_str} ({extra})"
+
+    title = f"tpm-mlx:{p} [{status_str}]"
+    set_process_title(title)
+    return title
+
+
+
 def get_active_memory_gb() -> float:
     """
     Returns the current active Unified Memory allocated by MLX in gigabytes.
@@ -121,19 +187,57 @@ def reclaim_metal_memory() -> None:
 
 import json
 
-def get_cached_models() -> List[Dict[str, Any]]:
-    """
-    Scans Hugging Face cache and returns only valid, locally downloaded models
-    compatible with TPM-MLX (generative LLMs, MTP assistants, and image generation models).
-    Filters out non-MLX, non-generative, audio (whisper), masked-LM, decoder subcomponents, or empty repos.
-    """
-    models = []
-    cache_dir = Path.home() / ".cache" / "huggingface" / "hub"
-    if not cache_dir.exists():
-        return models
 
+def classify_audio_model(repo_id: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Classifies an audio-capable repository into 'stt', 'tts', 'multimodal_audio', or None."""
+    import re
+
+    lower = (repo_id or "").lower()
+    tokens = set(re.split(r"[^a-z0-9]+", lower))
+    cfg_dict = cfg if isinstance(cfg, dict) else {}
+    archs = cfg_dict.get("architectures", [])
+    arch = archs[0].lower() if isinstance(archs, list) and archs else ""
+    model_type = str(cfg_dict.get("model_type", "")).lower()
+
+    if "whisper" in tokens or model_type == "whisper" or "whisper" in arch:
+        return "stt"
+
+    tts_keywords = {"chatterbox", "kokoro", "dia", "csm", "orpheus", "sparktts", "marvis", "sesame"}
+    if (
+        (tokens & tts_keywords)
+        or "spark-tts" in lower
+        or model_type in tts_keywords
+        or any(k in arch for k in tts_keywords)
+    ):
+        return "tts"
+
+    if "audio_config" in cfg_dict:
+        return "multimodal_audio"
+
+    return None
+
+
+def get_extra_models_dirs() -> List[Path]:
+    """Returns explicitly configured extra local model directories via TPM_EXTRA_MODELS_DIRS.
+
+    External removable volumes (e.g. /Volumes/MySSD/Models) are opt-in so background
+    launchd services never stall their asyncio event loop on macOS Removable Volumes checks.
+    """
+    dirs: List[Path] = []
+    env_val = os.environ.get("TPM_EXTRA_MODELS_DIRS", "")
+    if env_val.strip():
+        for raw in env_val.split(":"):
+            raw = raw.strip()
+            if raw:
+                p = Path(raw).expanduser()
+                if p.exists() and p.is_dir():
+                    dirs.append(p)
+    return dirs
+
+
+def _build_model_entry(repo_id: str, model_dir: Path, source: str = "hf_cache") -> Optional[Dict[str, Any]]:
+    """Inspects a model directory and returns classified metadata dict, or None if invalid."""
     skip_archs = {
-        "whisper",
         "xlmrobertaformaskedlm",
         "mbartforconditionalgeneration",
         "bertformaskedlm",
@@ -141,104 +245,204 @@ def get_cached_models() -> List[Dict[str, Any]]:
     }
 
     try:
-        for d in sorted(cache_dir.iterdir()):
-            if not d.name.startswith("models--"):
-                continue
-            repo_id = d.name.removeprefix("models--").replace("--", "/")
-            snaps_dir = d / "snapshots"
-            if not snaps_dir.exists():
-                continue
-            snaps = [p for p in snaps_dir.iterdir() if p.is_dir()]
-            if not snaps:
-                continue
-            latest = max(snaps, key=lambda p: p.stat().st_mtime)
-            files = list(latest.iterdir())
-            file_names = {f.name for f in files}
+        files = [f for f in model_dir.iterdir() if not f.name.startswith("._")]
+    except Exception:
+        return None
+    file_names = {f.name for f in files}
 
-            # Must have multiple files, not empty/incomplete
-            if not files or len(files) <= 1:
-                continue
+    if not files or len(files) <= 1:
+        return None
 
-            # Skip sub-components that aren't full models
-            if "decoder" in repo_id.lower() or ("encoder" in repo_id.lower() and not any(k in file_names for k in ("text_encoder", "transformer", "config.json"))):
-                continue
+    # Skip sub-components / LoRA-only packs that aren't standalone models
+    lower_id = repo_id.lower()
+    if "lora" in lower_id and "config.json" not in file_names:
+        return None
+    if "decoder" in lower_id or ("encoder" in lower_id and not any(k in file_names for k in ("text_encoder", "transformer", "config.json"))):
+        return None
 
-            # Check config.json for non-generative architectures
-            config_path = latest / "config.json"
-            arch = ""
-            model_type = ""
-            if config_path.exists():
+    config_path = model_dir / "config.json"
+    cfg: Dict[str, Any] = {}
+    arch = ""
+    model_type = ""
+    if config_path.exists():
+        try:
+            cfg = json.loads(config_path.read_text())
+            archs = cfg.get("architectures", [])
+            arch = archs[0] if isinstance(archs, list) and archs else ""
+            model_type = cfg.get("model_type", "")
+        except Exception:
+            cfg = {}
+
+    if model_type.lower() in skip_archs or arch.lower() in skip_archs:
+        return None
+
+    has_weights = any(f.suffix in (".safetensors", ".npz") for f in files) or any(
+        sub.is_dir() and any(sf.suffix in (".safetensors", ".npz") and not sf.name.startswith("._") for sf in sub.iterdir())
+        for sub in files if sub.is_dir()
+    )
+    if not has_weights:
+        return None
+
+    audio_type = classify_audio_model(repo_id, cfg)
+    is_audio = audio_type is not None
+    is_dedicated_audio = audio_type in ("stt", "tts")
+
+    is_video = (
+        not is_dedicated_audio
+        and (
+            any(k in lower_id for k in ("video", "fastframes", "wan", "phantom", "cogvideo", "ltx"))
+            or "video" in model_type.lower()
+            or "video" in arch.lower()
+        )
+    )
+    is_3d = (
+        not is_dedicated_audio
+        and not is_video
+        and (
+            any(k in lower_id for k in ("3d", "hunyuan3d", "hy3d", "shap-e", "triposr", "point-e"))
+            or "3d" in model_type.lower()
+            or "3d" in arch.lower()
+        )
+    )
+    is_image = (
+        not is_dedicated_audio
+        and not is_video
+        and not is_3d
+        and (
+            any(k in lower_id for k in ("flux", "diffusion", "klein", "sdxl", "stable-diffusion", "z_image", "z-image", "zimage", "qwen-image", "qwen_image", "studio-image"))
+            or ("bonsai" in lower_id and "image" in lower_id)
+            or ("qwen" in lower_id and "image" in lower_id)
+        )
+    )
+    is_embedding = (
+        not is_dedicated_audio
+        and not is_video
+        and not is_3d
+        and ("embedding" in lower_id or "embedding" in arch.lower())
+    )
+    is_draft = (
+        not is_dedicated_audio
+        and not is_video
+        and not is_3d
+        and not is_image
+        and not is_embedding
+        and (
+            "assistant" in lower_id
+            or "-mtp" in lower_id
+            or "_mtp" in lower_id
+            or "mtp" in arch.lower()
+            or "assistant" in arch.lower()
+        )
+    )
+
+    size_bytes = 0
+    try:
+        for f in files:
+            if f.is_file():
+                size_bytes += f.stat().st_size
+            elif f.is_dir():
+                for sf in f.iterdir():
+                    if sf.is_file() and not sf.name.startswith("._"):
+                        size_bytes += sf.stat().st_size
+    except Exception:
+        size_bytes = 0
+
+    return {
+        "repo_id": repo_id,
+        "size_on_disk": size_bytes,
+        "last_modified": model_dir.stat().st_mtime,
+        "local_path": str(model_dir),
+        "source": source,
+        "is_draft": is_draft,
+        "is_image": is_image,
+        "is_3d": is_3d,
+        "is_video": is_video,
+        "is_embedding": is_embedding,
+        "is_audio": is_audio,
+        "audio_type": audio_type,
+        "arch": arch or model_type,
+    }
+
+
+def get_cached_models() -> List[Dict[str, Any]]:
+    """
+    Scans Hugging Face cache and optional external model directories (e.g. external SSD)
+    and returns valid, locally available models compatible with TPM-MLX.
+    """
+    models: List[Dict[str, Any]] = []
+    seen_ids = set()
+    seen_real_paths = set()
+
+    # 1. Scan standard Hugging Face cache
+    cache_dir = Path.home() / ".cache" / "huggingface" / "hub"
+    if cache_dir.exists():
+        try:
+            for d in sorted(cache_dir.iterdir()):
+                if not d.name.startswith("models--"):
+                    continue
+                repo_id = d.name.removeprefix("models--").replace("--", "/")
+                snaps_dir = d / "snapshots"
+                if not snaps_dir.exists():
+                    continue
+                snaps = [p for p in snaps_dir.iterdir() if p.is_dir()]
+                if not snaps:
+                    continue
+                latest = max(snaps, key=lambda p: p.stat().st_mtime)
+                entry = _build_model_entry(repo_id, latest, source="hf_cache")
+                if entry is not None:
+                    models.append(entry)
+                    seen_ids.add(repo_id)
+                    try:
+                        seen_real_paths.add(latest.resolve())
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.warning(f"Could not scan Hugging Face cache directory: {e}")
+
+    # 2. Scan extra external model directories (e.g. /Volumes/MySSD/Models)
+    for extra_dir in get_extra_models_dirs():
+        try:
+            for d in sorted(extra_dir.iterdir()):
+                if d.name.startswith(".") or not d.is_dir():
+                    continue
+                if d.is_symlink():
+                    # Skip convenience alias symlinks pointing to sibling directories
+                    try:
+                        resolved_target = d.resolve()
+                        if resolved_target.parent == extra_dir.resolve():
+                            continue
+                    except Exception:
+                        continue
+
+                if d.name.startswith("models--"):
+                    repo_id = d.name.removeprefix("models--").replace("--", "/")
+                    snaps_dir = d / "snapshots"
+                    if snaps_dir.exists():
+                        snaps = [p for p in snaps_dir.iterdir() if p.is_dir() and not p.name.startswith("._")]
+                        if not snaps:
+                            continue
+                        target_dir = max(snaps, key=lambda p: p.stat().st_mtime)
+                    else:
+                        continue
+                else:
+                    # Flat local_dir backup on external SSD: use full path as loadable ID
+                    repo_id = str(d)
+                    target_dir = d
+
                 try:
-                    cfg = json.loads(config_path.read_text())
-                    archs = cfg.get("architectures", [])
-                    arch = archs[0] if isinstance(archs, list) and archs else ""
-                    model_type = cfg.get("model_type", "")
+                    real_p = target_dir.resolve()
                 except Exception:
-                    pass
+                    real_p = target_dir
+                if repo_id in seen_ids or real_p in seen_real_paths:
+                    continue
 
-            if model_type.lower() in skip_archs or arch.lower() in skip_archs:
-                continue
-
-            # Check for MLX weights (.safetensors or .npz) in root or subdirectories
-            has_weights = any(f.suffix in (".safetensors", ".npz") for f in files) or any(
-                sub.is_dir() and any(sf.suffix in (".safetensors", ".npz") for sf in sub.iterdir())
-                for sub in files if sub.is_dir()
-            )
-            if not has_weights:
-                continue
-
-            is_3d = (
-                any(k in repo_id.lower() for k in ("3d", "hunyuan3d", "hy3d", "shap-e", "triposr", "point-e"))
-                or "3d" in model_type.lower()
-                or "3d" in arch.lower()
-            )
-            is_image = (
-                not is_3d
-                and (
-                    any(k in repo_id.lower() for k in ("flux", "diffusion", "klein", "sdxl", "stable-diffusion", "z_image", "z-image", "zimage", "qwen-image", "qwen_image", "studio-image"))
-                    or ("bonsai" in repo_id.lower() and "image" in repo_id.lower())
-                    or ("qwen" in repo_id.lower() and "image" in repo_id.lower())
-                )
-            )
-            is_embedding = "embedding" in repo_id.lower() or "embedding" in arch.lower()
-            is_draft = (
-                not is_3d
-                and not is_image
-                and not is_embedding
-                and (
-                    "assistant" in repo_id.lower()
-                    or "-mtp" in repo_id.lower()
-                    or "_mtp" in repo_id.lower()
-                    or "mtp" in arch.lower()
-                    or "assistant" in arch.lower()
-                )
-            )
-
-            size_bytes = 0
-            try:
-                for f in files:
-                    if f.is_file():
-                        size_bytes += f.stat().st_size
-                    elif f.is_dir():
-                        for sf in f.iterdir():
-                            if sf.is_file():
-                                size_bytes += sf.stat().st_size
-            except Exception:
-                size_bytes = 0
-
-            models.append({
-                "repo_id": repo_id,
-                "size_on_disk": size_bytes,
-                "last_modified": latest.stat().st_mtime,
-                "local_path": str(latest),
-                "is_draft": is_draft,
-                "is_image": is_image,
-                "is_3d": is_3d,
-                "is_embedding": is_embedding,
-                "arch": arch or model_type,
-            })
-    except Exception as e:
-        logger.warning(f"Could not scan Hugging Face cache directory: {e}")
+                entry = _build_model_entry(repo_id, target_dir, source="external_ssd")
+                if entry is not None:
+                    models.append(entry)
+                    seen_ids.add(repo_id)
+                    seen_real_paths.add(real_p)
+        except Exception as e:
+            logger.warning(f"Could not scan extra models directory '{extra_dir}': {e}")
 
     return models
 

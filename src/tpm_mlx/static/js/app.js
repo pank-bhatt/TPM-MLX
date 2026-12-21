@@ -7,7 +7,7 @@
 import { initTheme } from "./theme.js";
 import { escapeHtml, formatMessageHtml, toggleThought } from "./markdown.js";
 import { initLightbox, openImageLightbox, closeImageLightbox, copyImageLink, handleUnsupportedModify, open3DLightbox, close3DLightbox } from "./lightbox.js";
-import { fetchModelsApi, loadModelApi, unloadModelsApi, uploadImageApi, generateImageApi, generate3DApi, streamChatCompletion } from "./api.js";
+import { fetchModelsApi, loadModelApi, unloadModelsApi, uploadImageApi, generateImageApi, generate3DApi, generateVideoApi, getVideoTaskApi, generateDirectorSceneApi, getDirectorTaskApi, streamChatCompletion } from "./api.js";
 import {
     chatSessions,
     activeSessionId,
@@ -29,6 +29,7 @@ let activeModel = "";
 let activeDraftModel = null;
 let activeImageModel = null;
 let active3DModel = null;
+let activeVideoModel = null;
 let cachedModelsList = [];
 let attachedReferenceImageUrl = null;
 
@@ -59,6 +60,13 @@ const currentModelHeader = document.getElementById("current-model-header");
 const headerSpeculationBadge = document.getElementById("header-speculation-badge");
 const chatContainer = document.getElementById("chat-container");
 const userInput = document.getElementById("user-input");
+const directorModeToggle = document.getElementById("director-mode-toggle");
+const directorStateBadge = document.getElementById("director-state-badge");
+const directorCinematographyGroup = document.getElementById("director-cinematography-group");
+const cameraMotionSelect = document.getElementById("camera-motion-select");
+const cameraFramingSelect = document.getElementById("camera-framing-select");
+const cameraLightingSelect = document.getElementById("camera-lighting-select");
+const cameraLensSelect = document.getElementById("camera-lens-select");
 
 export const DEFAULT_INPUT_PLACEHOLDER = "Ask anything";
 
@@ -180,12 +188,28 @@ export function openSidebar() {
 }
 
 /**
+ * Checks if a model name refers to a Video generator.
+ * @param {string} name
+ * @returns {boolean}
+ */
+export function isVideoModelName(name) {
+    if (!name) return false;
+    const lower = name.toLowerCase();
+    return lower.includes("fastframes") || 
+           lower.includes("wan") || 
+           lower.includes("phantom") ||
+           lower.includes("video") ||
+           lower.includes("cogvideo") ||
+           lower.includes("ltx");
+}
+
+/**
  * Checks if a model name refers to a 3D geometry generator.
  * @param {string} name
  * @returns {boolean}
  */
 export function is3DModelName(name) {
-    if (!name) return false;
+    if (!name || isVideoModelName(name)) return false;
     const lower = name.toLowerCase();
     return lower.includes("3d") || 
            lower.includes("hunyuan3d") || 
@@ -201,7 +225,7 @@ export function is3DModelName(name) {
  * @returns {boolean}
  */
 export function isImageModelName(name) {
-    if (!name || is3DModelName(name)) return false;
+    if (!name || isVideoModelName(name) || is3DModelName(name)) return false;
     const lower = name.toLowerCase();
     return lower.includes("flux") || 
            lower.includes("diffusion") || 
@@ -242,12 +266,19 @@ export function updateHeaderBadge(modelName, draftName, specMode, hasMtp, draftT
     currentModelHeader.textContent = modelName ? (isMobile ? modelName.split("/").pop() : modelName) : "Select and Load a Model";
     currentModelHeader.title = modelName || "";
     
-    const is3D = (backend === '3d') || is3DModelName(modelName);
-    const isImage = !is3D && ((backend === 'image') || isImageModelName(modelName));
+    const isVideo = (backend === 'video') || isVideoModelName(modelName);
+    const is3D = !isVideo && ((backend === '3d') || is3DModelName(modelName));
+    const isImage = !isVideo && !is3D && ((backend === 'image') || isImageModelName(modelName));
 
     if (modelName) {
         headerSpeculationBadge.style.display = "inline-block";
-        if (is3D) {
+        if (isVideo) {
+            headerSpeculationBadge.textContent = isMobile ? "🎬 Video Gen" : "🎬 FastFrames-S Video Generator";
+            headerSpeculationBadge.title = "Native 2-Step Causal Video Synthesis on MLX";
+            headerSpeculationBadge.style.background = "rgba(234, 88, 12, 0.15)";
+            headerSpeculationBadge.style.color = "#fb923c";
+            headerSpeculationBadge.style.borderColor = "rgba(234, 88, 12, 0.4)";
+        } else if (is3D) {
             headerSpeculationBadge.textContent = isMobile ? "🧊 3D Gen" : "🧊 Hunyuan3D Mesh Generator";
             headerSpeculationBadge.title = "Native 3D Geometry Synthesis on MLX";
             headerSpeculationBadge.style.background = "rgba(138, 43, 226, 0.15)";
@@ -346,8 +377,9 @@ export function handleModelSelectionChange() {
     if (selectedVal === "__CUSTOM__") {
         selectedVal = customModelInput.value.trim();
     }
-    const is3D = is3DModelName(selectedVal);
-    const isImage = !is3D && isImageModelName(selectedVal);
+    const isVideo = isVideoModelName(selectedVal);
+    const is3D = !isVideo && is3DModelName(selectedVal);
+    const isImage = !isVideo && !is3D && isImageModelName(selectedVal);
     
     const noticeEl = document.getElementById("image-model-notice");
     const tempContainer = tempSlider.closest(".control-group");
@@ -365,9 +397,53 @@ export function handleModelSelectionChange() {
     const threedQualitySelect = document.getElementById("threed-quality-select");
     const threedPaintResContainer = document.getElementById("threed-paint-res-container");
     const threedTexResContainer = document.getElementById("threed-texture-res-container");
+    const videoDurationContainer = document.getElementById("video-duration-container");
+    const videoDirectorContainer = document.getElementById("video-director-container");
+    const directorCinematographyGroup = document.getElementById("director-cinematography-group");
     const reasoningParent = reasoningContainer ? reasoningContainer.closest(".control-group") : null;
 
-    if (is3D) {
+    if (isVideo) {
+        // Hide MTP & text-generation controls
+        if (draftContainer) draftContainer.style.display = "none";
+        if (customDraftGroup) customDraftGroup.style.display = "none";
+        if (lookaheadContainer) lookaheadContainer.style.display = "none";
+        if (kvContainer) kvContainer.style.display = "none";
+        if (paramsTitle) paramsTitle.style.display = "none";
+        if (tempContainer) tempContainer.style.display = "none";
+        if (tokensContainer) tokensContainer.style.display = "none";
+        if (reasoningParent) reasoningParent.style.display = "none";
+
+        draftSelect.value = "__NONE__";
+        draftSelect.disabled = true;
+        draftTokensSelect.disabled = true;
+        kvSizeInput.disabled = true;
+        tempSlider.disabled = true;
+        tokensInput.disabled = true;
+        reasoningCheckbox.disabled = true;
+
+        const lowerSel = (selectedVal || "").toLowerCase();
+        if (noticeEl) {
+            if (lowerSel.includes("phantom")) {
+                noticeEl.innerHTML = '🎬 <b>Phantom-Wan 1.3B (MLX 4-bit)</b>: Multi-subject Image-to-Video & Subject-to-Video. Reference-injected chained CFG.';
+            } else if (lowerSel.includes("wan")) {
+                noticeEl.innerHTML = '🎥 <b>Wan2.1 T2V 1.3B (MLX 4-bit)</b>: FlowUniPC bidirectional video diffusion with TeaCache.';
+            } else {
+                noticeEl.innerHTML = '⚡ <b>FastFrames-S (MLX)</b>: Autoregressive 2-step causal video generation at 832×480 (16 fps). Constant unified memory.';
+            }
+            noticeEl.style.display = "block";
+        }
+        if (resContainer) resContainer.style.display = "none";
+        if (stepsContainer) stepsContainer.style.display = "none";
+        if (dirContainer) dirContainer.style.display = "none";
+        if (threedQualityContainer) threedQualityContainer.style.display = "none";
+        if (threedPaintResContainer) threedPaintResContainer.style.display = "none";
+        if (threedTexResContainer) threedTexResContainer.style.display = "none";
+        if (videoDurationContainer) videoDurationContainer.style.display = "block";
+        if (videoDirectorContainer) videoDirectorContainer.style.display = "block";
+    } else if (is3D) {
+        if (videoDurationContainer) videoDurationContainer.style.display = "none";
+        if (videoDirectorContainer) videoDirectorContainer.style.display = "none";
+        if (directorCinematographyGroup) directorCinematographyGroup.style.display = "none";
         // Hide MTP & text-generation controls
         if (draftContainer) draftContainer.style.display = "none";
         if (customDraftGroup) customDraftGroup.style.display = "none";
@@ -436,6 +512,9 @@ export function handleModelSelectionChange() {
         if (threedQualityContainer) threedQualityContainer.style.display = "none";
         if (threedPaintResContainer) threedPaintResContainer.style.display = "none";
         if (threedTexResContainer) threedTexResContainer.style.display = "none";
+        if (videoDurationContainer) videoDurationContainer.style.display = "none";
+        if (videoDirectorContainer) videoDirectorContainer.style.display = "none";
+        if (directorCinematographyGroup) directorCinematographyGroup.style.display = "none";
 
         // Auto-adjust default step count based on model family (8 for Qwen Turbo, 40 for Qwen Base, 4 for FLUX/Z-Image)
         if (stepsSlider && stepsVal) {
@@ -507,6 +586,9 @@ export function handleModelSelectionChange() {
         if (threedQualityContainer) threedQualityContainer.style.display = "none";
         if (threedPaintResContainer) threedPaintResContainer.style.display = "none";
         if (threedTexResContainer) threedTexResContainer.style.display = "none";
+        if (videoDurationContainer) videoDurationContainer.style.display = "none";
+        if (videoDirectorContainer) videoDirectorContainer.style.display = "none";
+        if (directorCinematographyGroup) directorCinematographyGroup.style.display = "none";
         autoSelectMatchingDraft(selectedVal);
     }
 }
@@ -683,6 +765,116 @@ export function build3DMetricsHtml(metrics = {}) {
             <span class="metric-icon">📍</span>
             <span>Vertices:</span>
             <span class="metric-val">${metrics.vertices.toLocaleString()}</span>
+        </div>` : ''}
+        ${metrics.peak_memory_gb !== undefined ? `
+        <div class="metric" data-tooltip="Peak Unified Memory Footprint">
+            <span class="metric-icon">💾</span>
+            <span>Peak VRAM:</span>
+            <span class="metric-val">${metrics.peak_memory_gb} GB</span>
+        </div>` : ''}
+    `;
+}
+
+/**
+ * Builds HTML for video generation result card.
+ */
+export function buildVideoCardHtml(item, metrics = {}) {
+    const videoUrl = item.video_url || "";
+    return `
+        <div class="video-result-card" style="margin-top: 10px; max-width: 520px; border-radius: 14px; overflow: hidden; background: var(--surface); border: 1px solid var(--border);">
+            <div class="video-player-wrapper" style="position: relative; width: 100%; aspect-ratio: 832/480; background: #000;">
+                <video src="${videoUrl}" controls autoplay loop muted playsinline style="width: 100%; height: 100%; object-fit: contain;"></video>
+            </div>
+            <div class="image-actions" style="display: flex; gap: 8px; padding: 10px 12px; background: var(--surface-hover);">
+                <a href="${videoUrl}" target="_blank" class="img-action-btn">
+                    🎬 Popout Video
+                </a>
+                <a href="${videoUrl}" download="generated_video.mp4" class="img-action-btn">
+                    ⬇️ Download MP4
+                </a>
+            </div>
+        </div>
+    `;
+}
+
+/**
+ * Builds HTML for AI Video Director result card (Anchor Keyframe + Animated Video).
+ */
+export function buildDirectorCardHtml(treatment = {}, anchorUrl = "", videoItem = {}, metrics = {}) {
+    const videoUrl = videoItem.video_url || "";
+    return `
+        <div class="director-result-card" style="margin-top: 10px; max-width: 580px; border-radius: 14px; overflow: hidden; background: var(--surface); border: 1px solid var(--border);">
+            <div style="padding: 10px 14px; background: var(--card-bg-subtle); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between;">
+                <div style="font-weight: 600; font-size: 13px; color: var(--text-primary); display: flex; align-items: center; gap: 6px;">
+                    <span>🎬</span><span>AI Video Director & Cinematographer</span>
+                </div>
+                <span style="font-size: 10.5px; padding: 2px 8px; border-radius: 12px; background: rgba(0, 180, 216, 0.15); color: #00b4d8; font-weight: 600;">2-Stage Cascade</span>
+            </div>
+            <div style="padding: 10px 14px; font-size: 12px; color: var(--text-secondary); line-height: 1.5; border-bottom: 1px solid var(--border);">
+                <div style="margin-bottom: 4px;"><b style="color: var(--text-primary);">Concept:</b> ${escapeHtml(treatment.scene_concept || "Cinematic scene")}</div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px; margin-top: 6px; font-size: 11.5px;">
+                    <div><b style="color: var(--text-primary);">Camera:</b> ${escapeHtml(treatment.camera_trajectory || "Dynamic")}</div>
+                    <div><b style="color: var(--text-primary);">Optics:</b> ${escapeHtml(treatment.optical_framing || "35mm")}</div>
+                    <div><b style="color: var(--text-primary);">Lighting:</b> ${escapeHtml(treatment.lighting_setup || "Natural")}</div>
+                    <div><b style="color: var(--text-primary);">Status:</b> Frame 0 Locked → Video Animated</div>
+                </div>
+            </div>
+            <div style="display: flex; gap: 10px; padding: 12px 14px; background: var(--surface);">
+                ${anchorUrl ? `
+                <div style="flex: 1; min-width: 0;">
+                    <div style="font-size: 11px; font-weight: 600; margin-bottom: 4px; color: var(--text-secondary);">Stage 1: Anchor Keyframe</div>
+                    <div style="aspect-ratio: 832/480; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: #000;">
+                        <img src="${anchorUrl}" alt="Anchor Keyframe" style="width: 100%; height: 100%; object-fit: cover; cursor: pointer;" onclick="window.open('${anchorUrl}', '_blank')" />
+                    </div>
+                </div>` : ''}
+                <div style="flex: ${anchorUrl ? '1.5' : '1'}; min-width: 0;">
+                    <div style="font-size: 11px; font-weight: 600; margin-bottom: 4px; color: var(--text-secondary);">Stage 2: Kinematic Video</div>
+                    <div style="aspect-ratio: 832/480; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: #000;">
+                        <video src="${videoUrl}" controls autoplay loop muted playsinline style="width: 100%; height: 100%; object-fit: contain;"></video>
+                    </div>
+                </div>
+            </div>
+            <div class="image-actions" style="display: flex; justify-content: flex-end; gap: 8px; padding: 8px 12px; background: var(--surface-hover);">
+                ${anchorUrl ? `<a href="${anchorUrl}" target="_blank" class="img-action-btn">🖼 Keyframe</a>` : ''}
+                <a href="${videoUrl}" target="_blank" class="img-action-btn">🎬 Popout Video</a>
+                <a href="${videoUrl}" download="cinematic_scene.mp4" class="img-action-btn">⬇️ Download MP4</a>
+            </div>
+        </div>
+    `;
+}
+
+/**
+ * Builds HTML for video generation telemetry bar.
+ */
+export function buildVideoMetricsHtml(metrics = {}) {
+    return `
+        <div class="metric" data-tooltip="Model used for Video generation">
+            <span class="metric-icon">🎬</span>
+            <span class="metric-val" style="color: var(--primary);">FastFrames-S (MLX)</span>
+        </div>
+        ${metrics.generation_time_s !== undefined ? `
+        <div class="metric" data-tooltip="Total Video Generation Latency">
+            <span class="metric-icon">⏱️</span>
+            <span>Latency:</span>
+            <span class="metric-val">${metrics.generation_time_s}s</span>
+        </div>` : ''}
+        ${metrics.fps_generated !== undefined ? `
+        <div class="metric" data-tooltip="Frames Generated Per Second">
+            <span class="metric-icon">⚡</span>
+            <span>Gen Speed:</span>
+            <span class="metric-val">${metrics.fps_generated} fps</span>
+        </div>` : ''}
+        ${metrics.total_frames !== undefined ? `
+        <div class="metric" data-tooltip="Total Video Frames">
+            <span class="metric-icon">🎞️</span>
+            <span>Frames:</span>
+            <span class="metric-val">${metrics.total_frames}</span>
+        </div>` : ''}
+        ${metrics.resolution !== undefined ? `
+        <div class="metric" data-tooltip="Video Output Resolution">
+            <span class="metric-icon">📐</span>
+            <span>Res:</span>
+            <span class="metric-val">${metrics.resolution}</span>
         </div>` : ''}
         ${metrics.peak_memory_gb !== undefined ? `
         <div class="metric" data-tooltip="Peak Unified Memory Footprint">
@@ -913,7 +1105,14 @@ export function renderSessionMessages(sessionId) {
             const contentDiv = document.createElement("div");
             contentDiv.className = "message-body";
 
-            if (msg.is3D && msg.model3DItem) {
+            if (msg.isVideo && msg.videoItem) {
+                const descHtml = msg.content ? `<div style="margin-bottom: 8px; font-size: 13.5px; color: var(--text-secondary);">${escapeHtml(msg.content)}</div>` : "";
+                if (msg.directorTreatment) {
+                    contentDiv.innerHTML = descHtml + buildDirectorCardHtml(msg.directorTreatment, msg.anchorImageUrl, msg.videoItem, msg.metrics);
+                } else {
+                    contentDiv.innerHTML = descHtml + buildVideoCardHtml(msg.videoItem, msg.metrics);
+                }
+            } else if (msg.is3D && msg.model3DItem) {
                 const descHtml = msg.content ? `<div style="margin-bottom: 8px; font-size: 13.5px; color: var(--text-secondary);">${escapeHtml(msg.content)}</div>` : "";
                 contentDiv.innerHTML = descHtml + build3DCardHtml(msg.model3DItem, msg.metrics);
             } else if (msg.isImageGen && msg.imageUrl) {
@@ -931,7 +1130,9 @@ export function renderSessionMessages(sessionId) {
             if (msg.metrics) {
                 const metricsDiv = document.createElement("div");
                 metricsDiv.className = "metrics-bar";
-                if (msg.is3D) {
+                if (msg.isVideo) {
+                    metricsDiv.innerHTML = buildVideoMetricsHtml(msg.metrics);
+                } else if (msg.is3D) {
                     metricsDiv.innerHTML = build3DMetricsHtml(msg.metrics);
                 } else if (msg.isImageGen) {
                     metricsDiv.innerHTML = buildImageMetricsHtml(msg.metrics, msg.modelDisplayName);
@@ -969,6 +1170,9 @@ export async function fetchModels() {
         const textOptGroup = document.createElement("optgroup");
         textOptGroup.label = "💬 Text & Vision LLMs";
 
+        const videoOptGroup = document.createElement("optgroup");
+        videoOptGroup.label = "🎬 Video Generation Models";
+
         const imageOptGroup = document.createElement("optgroup");
         imageOptGroup.label = "🎨 Image Generation Models";
 
@@ -981,9 +1185,10 @@ export async function fetchModels() {
         let activeFound = false;
 
         cachedModelsList.forEach(m => {
-            const is3D = m.is_3d || is3DModelName(m.id);
-            const isImage = !is3D && (m.is_image || isImageModelName(m.id));
-            const isDraft = !is3D && !isImage && (m.is_draft || m.id.toLowerCase().includes("assistant") || m.id.toLowerCase().includes("-mtp"));
+            const isVideo = m.is_video || isVideoModelName(m.id);
+            const is3D = !isVideo && (m.is_3d || is3DModelName(m.id));
+            const isImage = !isVideo && !is3D && (m.is_image || isImageModelName(m.id));
+            const isDraft = !isVideo && !is3D && !isImage && (m.is_draft || m.id.toLowerCase().includes("assistant") || m.id.toLowerCase().includes("-mtp"));
             
             if (isDraft) {
                 const opt = document.createElement("option");
@@ -993,6 +1198,17 @@ export async function fetchModels() {
                 opt.textContent = formatModelDisplayLabel(m.id, isDraftActive);
                 if (isDraftActive) opt.selected = true;
                 draftOptGroup.appendChild(opt);
+            } else if (isVideo) {
+                const opt = document.createElement("option");
+                opt.value = m.id;
+                opt.title = m.id;
+                const isVidActive = (activeModel === m.id);
+                opt.textContent = formatModelDisplayLabel(m.id, isVidActive);
+                if (activeModel === m.id) {
+                    opt.selected = true;
+                    activeFound = true;
+                }
+                videoOptGroup.appendChild(opt);
             } else if (is3D) {
                 const opt = document.createElement("option");
                 opt.value = m.id;
@@ -1034,6 +1250,9 @@ export async function fetchModels() {
         customBaseOpt.value = "__CUSTOM__";
         customBaseOpt.textContent = "✏️ Enter Custom Model HF ID...";
         modelSelect.appendChild(textOptGroup);
+        if (videoOptGroup.children.length > 0) {
+            modelSelect.appendChild(videoOptGroup);
+        }
         modelSelect.appendChild(imageOptGroup);
         if (threedOptGroup.children.length > 0) {
             modelSelect.appendChild(threedOptGroup);
@@ -1297,16 +1516,21 @@ export async function sendMessage() {
     userInput.disabled = true;
     sendBtn.disabled = true;
 
-    const isCurrent3DModel = is3DModelName(activeModel) || (currentModelHeader.textContent && is3DModelName(currentModelHeader.textContent));
-    const isExplicit3DCmd = userText.startsWith("/3d");
+    const isDirectorCmd = userText.startsWith("/director") || userText.startsWith("/scene");
+    const isExplicitVideoCmd = userText.startsWith("/video") || userText.startsWith("/animate") || isDirectorCmd;
+    const isCurrentVideoModel = isVideoModelName(activeModel) || (currentModelHeader.textContent && isVideoModelName(currentModelHeader.textContent));
+    const routeToVideoEngine = isExplicitVideoCmd || isCurrentVideoModel;
+
+    const isCurrent3DModel = !routeToVideoEngine && (is3DModelName(activeModel) || (currentModelHeader.textContent && is3DModelName(currentModelHeader.textContent)));
+    const isExplicit3DCmd = !routeToVideoEngine && userText.startsWith("/3d");
     const routeTo3DEngine = isExplicit3DCmd || isCurrent3DModel;
 
-    const isCurrentImageModel = !routeTo3DEngine && (isImageModelName(activeModel) || (currentModelHeader.textContent && isImageModelName(currentModelHeader.textContent)));
-    const isExplicitImageCmd = !routeTo3DEngine && (userText.startsWith("/image") || userText.startsWith("/edit"));
+    const isCurrentImageModel = !routeToVideoEngine && !routeTo3DEngine && (isImageModelName(activeModel) || (currentModelHeader.textContent && isImageModelName(currentModelHeader.textContent)));
+    const isExplicitImageCmd = !routeToVideoEngine && !routeTo3DEngine && (userText.startsWith("/image") || userText.startsWith("/edit"));
     const routeToImageEngine = isExplicitImageCmd || isCurrentImageModel;
 
     let userContentPayload = userText;
-    if (!routeToImageEngine && !routeTo3DEngine && currentRefUrl) {
+    if (!routeToVideoEngine && !routeToImageEngine && !routeTo3DEngine && currentRefUrl) {
         const fullUrl = currentRefUrl.startsWith("http") || currentRefUrl.startsWith("data:")
             ? currentRefUrl
             : `${window.location.origin}${currentRefUrl}`;
@@ -1345,6 +1569,158 @@ export async function sendMessage() {
     assistantMsgDiv.appendChild(contentDiv);
     assistantMsgDiv.appendChild(metricsDiv);
     chatContainer.appendChild(assistantMsgDiv);
+
+    if (routeToVideoEngine) {
+        const isDirectorMode = (directorModeToggle && directorModeToggle.checked) || isDirectorCmd;
+        const videoPrompt = isExplicitVideoCmd 
+            ? userText.replace(/^\/(?:video|animate|director|scene)\s*/i, "").trim() 
+            : userText.trim();
+        const durationSelect = document.getElementById("video-duration-select");
+        const numFrames = durationSelect ? parseInt(durationSelect.value) : 81;
+        const totalLatent = Math.ceil((numFrames + 3) / 4);
+
+        if (isDirectorMode) {
+            let statusText = "🎬 AI Director: Analyzing scene & planning cinematography...";
+            loaderDiv.innerHTML = `<span class="typing-status-pill"><span>🎬</span><span id="video-progress-text">${statusText}</span><span class="typing-status-dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></span></span>`;
+            clearAttachedReferenceImage();
+
+            try {
+                const cinemaPayload = {
+                    camera_motion: cameraMotionSelect ? cameraMotionSelect.value : "orbit_360",
+                    shot_scale: cameraFramingSelect ? cameraFramingSelect.value : "medium_shot",
+                    lighting: cameraLightingSelect ? cameraLightingSelect.value : "golden_hour",
+                    lens: cameraLensSelect ? cameraLensSelect.value : "35mm_anamorphic",
+                    speed: "normal"
+                };
+
+                let chosenVideoModel = "mlx-community/Phantom-Wan-1.3B";
+                const selVal = modelSelect.value;
+                if (selVal && isVideoModelName(selVal)) {
+                    chosenVideoModel = selVal;
+                }
+
+                const dirPayload = {
+                    scene_prompt: videoPrompt || "A warrior powering up to golden aura energy",
+                    cinematography: cinemaPayload,
+                    anchor_model: "flux2-klein-4b",
+                    video_model: chosenVideoModel,
+                    num_frames: numFrames,
+                    fps: 16,
+                    async_mode: true
+                };
+
+                const initResp = await generateDirectorSceneApi(dirPayload);
+                const taskId = initResp.task_id;
+
+                let taskStatus = initResp;
+                while (taskStatus.status === "processing" || taskStatus.status === "pending") {
+                    await new Promise(r => setTimeout(r, 1500));
+                    taskStatus = await getDirectorTaskApi(taskId);
+                    const progressTextEl = document.getElementById("video-progress-text");
+                    if (progressTextEl) {
+                        const pct = Math.round((taskStatus.progress || 0) * 100);
+                        progressTextEl.textContent = `🎬 AI Director: [${taskStatus.stage || 'Synthesizing'}] (${pct}%)...`;
+                    }
+                }
+
+                if (taskStatus.status === "failed") {
+                    throw new Error(taskStatus.error || "Director scene generation failed on backend");
+                }
+
+                const metrics = taskStatus.tpm_metrics || {};
+                const summaryText = `AI Video Director completed scene (${metrics.total_frames || numFrames} frames @ 16 fps) in ${metrics.generation_time_s || 0}s (${metrics.fps_generated || 0} fps).`;
+                contentDiv.innerHTML = `<div style="margin-bottom: 8px; font-size: 13.5px; color: var(--text-secondary);">${escapeHtml(summaryText)}</div>` + buildDirectorCardHtml(taskStatus.director_treatment || {}, taskStatus.anchor_image_url, { video_url: taskStatus.video_url }, metrics);
+                metricsDiv.innerHTML = buildVideoMetricsHtml(metrics);
+                metricsDiv.style.display = "flex";
+
+                session.messages.push({
+                    role: "assistant",
+                    content: summaryText,
+                    isVideo: true,
+                    videoItem: { video_url: taskStatus.video_url },
+                    directorTreatment: taskStatus.director_treatment,
+                    anchorImageUrl: taskStatus.anchor_image_url,
+                    metrics: metrics,
+                    timestamp: Date.now()
+                });
+                saveSessionsState();
+            } catch (err) {
+                contentDiv.innerHTML = `<span style="color: var(--danger);">❌ Scene Director Error: ${escapeHtml(err.message)}</span>`;
+            } finally {
+                userInput.disabled = false;
+                sendBtn.disabled = false;
+                ensureInputPlaceholder();
+                userInput.focus();
+            }
+            return;
+        }
+
+        let chosenModel = "apple/FastFrames-S";
+        const selVal = modelSelect.value;
+        if (selVal && isVideoModelName(selVal)) {
+            chosenModel = selVal;
+        }
+        let statusText = `Synthesizing ${numFrames}-frame video with ${chosenModel.replace(/.*\//, '')}...`;
+        loaderDiv.innerHTML = `<span class="typing-status-pill"><span>🎬</span><span id="video-progress-text">${statusText}</span><span class="typing-status-dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></span></span>`;
+        clearAttachedReferenceImage();
+
+        try {
+            const presetSelect = document.getElementById("video-preset-select");
+            const selectedPreset = presetSelect ? presetSelect.value : "fast";
+            const payload = {
+                model: chosenModel,
+                prompt: videoPrompt || "A scenic waterfall cascading into a crystal lake at sunrise",
+                num_frames: numFrames,
+                fps: 16,
+                preset: selectedPreset,
+                async_mode: true,
+            };
+            const initResp = await generateVideoApi(payload);
+            const taskId = initResp.task_id;
+
+            // Poll task status asynchronously to avoid browser socket timeouts
+            let taskStatus = initResp;
+            while (taskStatus.status === "processing" || taskStatus.status === "pending") {
+                await new Promise(r => setTimeout(r, 1500));
+                taskStatus = await getVideoTaskApi(taskId);
+                const progressTextEl = document.getElementById("video-progress-text");
+                if (progressTextEl && taskStatus.current_frame !== undefined) {
+                    const pct = Math.round((taskStatus.progress || 0) * 100);
+                    progressTextEl.textContent = `Synthesizing video: frame ${taskStatus.current_frame} / ${taskStatus.total_frames || totalLatent} (${pct}%)...`;
+                }
+            }
+
+            if (taskStatus.status === "failed") {
+                throw new Error(taskStatus.error || "Video synthesis failed on backend");
+            }
+
+            const item = taskStatus.data && taskStatus.data.length > 0 ? taskStatus.data[0] : {};
+            const metrics = taskStatus.tpm_metrics || {};
+
+            const summaryText = `Generated ${metrics.total_frames || numFrames} video frames (${metrics.resolution || '832x480'} @ 16 fps) in ${metrics.generation_time_s || 0}s (${metrics.fps_generated || 0} fps).`;
+            contentDiv.innerHTML = `<div style="margin-bottom: 8px; font-size: 13.5px; color: var(--text-secondary);">${escapeHtml(summaryText)}</div>` + buildVideoCardHtml(item, metrics);
+            metricsDiv.innerHTML = buildVideoMetricsHtml(metrics);
+            metricsDiv.style.display = "flex";
+
+            session.messages.push({
+                role: "assistant",
+                content: summaryText,
+                isVideo: true,
+                videoItem: item,
+                metrics: metrics,
+                timestamp: Date.now()
+            });
+            saveSessionsState();
+        } catch (err) {
+            contentDiv.innerHTML = `<span style="color: var(--danger);">❌ Video Generation Error: ${escapeHtml(err.message)}</span>`;
+        } finally {
+            userInput.disabled = false;
+            sendBtn.disabled = false;
+            ensureInputPlaceholder();
+            userInput.focus();
+        }
+        return;
+    }
     if (routeTo3DEngine) {
         const threedPrompt = isExplicit3DCmd ? userText.slice(3).trim() : userText.trim();
         const qualitySelect = document.getElementById("threed-quality-select");
@@ -1693,6 +2069,20 @@ function initEventListeners() {
         reasoningCheckbox.dispatchEvent(new Event("change"));
     });
     updateReasoningBadge();
+
+    if (directorModeToggle) {
+        directorModeToggle.addEventListener("change", () => {
+            const isDir = directorModeToggle.checked;
+            if (directorStateBadge) {
+                directorStateBadge.textContent = isDir ? "ON" : "OFF";
+                directorStateBadge.style.color = isDir ? "var(--primary)" : "var(--text-primary)";
+                directorStateBadge.style.borderColor = isDir ? "var(--primary)" : "var(--border-hover)";
+            }
+            if (directorCinematographyGroup) {
+                directorCinematographyGroup.style.display = isDir ? "block" : "none";
+            }
+        });
+    }
 
     // Auto-growing textarea
     userInput.addEventListener("input", () => {

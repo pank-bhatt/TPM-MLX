@@ -6,6 +6,8 @@ from tpm_mlx.routes.chat import router as chat_router
 from tpm_mlx.routes.images import router as images_router
 from tpm_mlx.routes.embeddings import router as embeddings_router
 from tpm_mlx.routes.threed import router as threed_router
+from tpm_mlx.routes.video import router as video_router
+from tpm_mlx.routes.audio import router as audio_router
 
 __all__ = [
     "views_router",
@@ -14,5 +16,7 @@ __all__ = [
     "images_router",
     "embeddings_router",
     "threed_router",
+    "video_router",
+    "audio_router",
 ]
 

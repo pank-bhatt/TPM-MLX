@@ -225,6 +225,88 @@
             </select>
         </div>
 
+        <div class="control-group" id="video-duration-container" style="display: none; margin-top: 12px;">
+            <label for="video-preset-select">Speed / Quality Preset</label>
+            <select id="video-preset-select" style="margin-bottom: 10px;">
+                <option value="fast" selected>⚡ Fast 4-Step (LightX2V Distilled Q4)</option>
+                <option value="quality">🎬 Quality (10-Step Undistilled CFG)</option>
+            </select>
+            <label for="video-duration-select">Video Duration & Frames</label>
+            <select id="video-duration-select">
+                <option value="49">🎬 3 Seconds (49 frames @ 16 fps — Rapid)</option>
+                <option value="81" selected>🎬 5 Seconds (81 frames @ 16 fps — Standard)</option>
+                <option value="160">🎬 10 Seconds (160 frames @ 16 fps — Extended)</option>
+                <option value="240">🎬 15 Seconds (240 frames @ 16 fps — Ultra Long)</option>
+            </select>
+        </div>
+
+        <div class="control-group" id="video-director-container" style="display: none; margin-top: 12px;">
+            <div class="toggle-container" id="video-director-toggle-container" title="Toggle AI Video Director & Cinematographer orchestration">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <span class="toggle-label" style="font-size: 13px; font-weight: 500; color: var(--text-primary); user-select: none;">🎬 AI Video Director</span>
+                    <span id="director-state-badge" style="font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 10px; background: var(--surface-hover); color: var(--text-primary); border: 1px solid var(--border-hover); user-select: none;">OFF</span>
+                </div>
+                <label class="switch">
+                    <input type="checkbox" id="director-mode-toggle">
+                    <span class="slider round"></span>
+                </label>
+            </div>
+        </div>
+
+        <div id="director-cinematography-group" style="display: none; margin-top: 8px; padding: 10px 12px; background: var(--card-bg-subtle); border: 1px solid var(--border-hover); border-radius: 8px;">
+            <div style="font-size: 11px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; margin-bottom: 8px; letter-spacing: 0.5px;">🎥 Cinematographer Controls</div>
+            <div class="control-group" style="margin-bottom: 8px;">
+                <label for="camera-motion-select" style="font-size: 11.5px;">Camera Trajectory</label>
+                <select id="camera-motion-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="static">Static (Tripod Focus)</option>
+                    <option value="pan_left">Pan Left (Sweep)</option>
+                    <option value="pan_right">Pan Right (Sweep)</option>
+                    <option value="tilt_up">Tilt Up (Elevation Reveal)</option>
+                    <option value="tilt_down">Tilt Down (Ground Descend)</option>
+                    <option value="dolly_in">Dolly In (Push-In Dramatic)</option>
+                    <option value="dolly_out">Dolly Out (Pull-Back)</option>
+                    <option value="orbit_360" selected>Orbit 360 (Revolution Around Subject)</option>
+                    <option value="tracking_shot">Tracking Shot (Parallel Motion)</option>
+                    <option value="crane_down">Crane Down (High-Angle Sweep)</option>
+                    <option value="handheld">Handheld (Organic Shakes)</option>
+                </select>
+            </div>
+
+            <div class="control-group" style="margin-bottom: 8px;">
+                <label for="camera-framing-select" style="font-size: 11.5px;">Shot Framing & Scale</label>
+                <select id="camera-framing-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="extreme_wide_shot">Extreme Wide (Landscape)</option>
+                    <option value="wide_shot">Wide Shot (Full Body)</option>
+                    <option value="medium_shot" selected>Medium Shot (Waist Up)</option>
+                    <option value="close_up">Close-Up (Facial / Emotion)</option>
+                    <option value="extreme_close_up">Extreme Macro (Micro Details)</option>
+                </select>
+            </div>
+
+            <div class="control-group" style="margin-bottom: 8px;">
+                <label for="camera-lighting-select" style="font-size: 11.5px;">Atmospheric Lighting</label>
+                <select id="camera-lighting-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="cinematic_natural">Cinematic Natural</option>
+                    <option value="golden_hour" selected>Golden Hour (Amber Sunset)</option>
+                    <option value="cyberpunk_neon">Cyberpunk Neon (Cyan/Magenta)</option>
+                    <option value="moody_noir">Moody Noir (Dramatic Chiaroscuro)</option>
+                    <option value="volumetric_god_rays">Volumetric God Rays (Haze)</option>
+                    <option value="studio_high_key">Studio High-Key (Clean Three-Point)</option>
+                </select>
+            </div>
+
+            <div class="control-group" style="margin-bottom: 0;">
+                <label for="camera-lens-select" style="font-size: 11.5px;">Cinema Lens Optics</label>
+                <select id="camera-lens-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="24mm_wide">24mm Wide-Angle Prime</option>
+                    <option value="35mm_anamorphic" selected>35mm Anamorphic (Oval Bokeh)</option>
+                    <option value="50mm_prime">50mm Standard Prime</option>
+                    <option value="85mm_portrait">85mm Telephoto Portrait</option>
+                    <option value="macro">Macro Cinema Lens</option>
+                </select>
+            </div>
+        </div>
+
         <div class="section-title" id="parameters-section-title">Parameters</div>
 
         <div class="control-group">
@@ -342,6 +424,6 @@
     </div>
 
     <!-- Main Module Script -->
-    <script type="module" src="/static/js/app.js?v=0.3.9"></script>
+    <script type="module" src="/static/js/app.js?v=0.4.0"></script>
 </body>
 </html>

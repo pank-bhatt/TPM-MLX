@@ -26,6 +26,8 @@ from tpm_mlx.routes import (
     images_router,
     embeddings_router,
     threed_router,
+    video_router,
+    audio_router,
 )
 from tpm_mlx.schemas import (
     ChatMessage,
@@ -129,6 +131,55 @@ async def _idle_eviction_watchdog():
                             loop = asyncio.get_running_loop()
                             await loop.run_in_executor(state.mlx_executor, state.unload_embedding_engine)
 
+            # 5. Video Engine Idle Check
+            timeout_vid = state.IDLE_TIMEOUT_VIDEO
+            if (
+                timeout_vid > 0
+                and state.video_engine is not None
+                and state.busy_counts.get("video", 0) == 0
+                and (now - state.last_completed.get("video", 0.0)) > timeout_vid
+            ):
+                from tpm_mlx.routes.video import TASKS as VIDEO_TASKS
+                active_vid_tasks = any(t.status in ("processing", "queued") for t in VIDEO_TASKS.values())
+                if not active_vid_tasks and not state.video_loading_lock.locked():
+                    async with state.video_loading_lock:
+                        if state.video_engine is not None and state.busy_counts.get("video", 0) == 0:
+                            idle_sec = int(now - state.last_completed.get("video", 0.0))
+                            logger.info(f"Safe Idle Eviction: Video engine idle for {idle_sec}s (threshold {timeout_vid}s). Reclaiming Unified Memory...")
+                            loop = asyncio.get_running_loop()
+                            await loop.run_in_executor(state.mlx_executor, state.unload_video_engine)
+
+            # 6. Audio STT Engine Idle Check
+            timeout_audio = state.IDLE_TIMEOUT_AUDIO
+            if (
+                timeout_audio > 0
+                and state.stt_engine is not None
+                and state.busy_counts.get("audio_stt", 0) == 0
+                and (now - state.last_completed.get("audio_stt", 0.0)) > timeout_audio
+            ):
+                if not state.stt_loading_lock.locked():
+                    async with state.stt_loading_lock:
+                        if state.stt_engine is not None and state.busy_counts.get("audio_stt", 0) == 0:
+                            idle_sec = int(now - state.last_completed.get("audio_stt", 0.0))
+                            logger.info(f"Safe Idle Eviction: Audio STT engine idle for {idle_sec}s (threshold {timeout_audio}s). Reclaiming Unified Memory...")
+                            loop = asyncio.get_running_loop()
+                            await loop.run_in_executor(state.mlx_executor, state.unload_stt_engine)
+
+            # 7. Audio TTS Engine Idle Check
+            if (
+                timeout_audio > 0
+                and state.tts_engine is not None
+                and state.busy_counts.get("audio_tts", 0) == 0
+                and (now - state.last_completed.get("audio_tts", 0.0)) > timeout_audio
+            ):
+                if not state.tts_loading_lock.locked():
+                    async with state.tts_loading_lock:
+                        if state.tts_engine is not None and state.busy_counts.get("audio_tts", 0) == 0:
+                            idle_sec = int(now - state.last_completed.get("audio_tts", 0.0))
+                            logger.info(f"Safe Idle Eviction: Audio TTS engine idle for {idle_sec}s (threshold {timeout_audio}s). Reclaiming Unified Memory...")
+                            loop = asyncio.get_running_loop()
+                            await loop.run_in_executor(state.mlx_executor, state.unload_tts_engine)
+
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -171,6 +222,35 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.error(f"Failed to load default image model {default_image_model} on startup: {e}")
 
+    default_video_model = os.environ.get("TPM_DEFAULT_VIDEO_MODEL")
+    if default_video_model:
+        try:
+            await state.get_or_load_video_engine(default_video_model)
+        except Exception as e:
+            logger.error(f"Failed to load default video model {default_video_model} on startup: {e}")
+
+    default_3d_model = os.environ.get("TPM_DEFAULT_3D_MODEL")
+    if default_3d_model:
+        try:
+            await state.get_or_load_3d_engine(default_3d_model)
+        except Exception as e:
+            logger.error(f"Failed to load default 3D model {default_3d_model} on startup: {e}")
+
+    default_stt_model = os.environ.get("TPM_DEFAULT_STT_MODEL")
+    if default_stt_model:
+        try:
+            await state.get_or_load_stt_engine(default_stt_model)
+        except Exception as e:
+            logger.error(f"Failed to load default STT model {default_stt_model} on startup: {e}")
+
+    default_tts_model = os.environ.get("TPM_DEFAULT_TTS_MODEL")
+    if default_tts_model:
+        try:
+            await state.get_or_load_tts_engine(default_tts_model)
+        except Exception as e:
+            logger.error(f"Failed to load default TTS model {default_tts_model} on startup: {e}")
+
+
     # Start the safe idle eviction watchdog background task
     watchdog_task = asyncio.create_task(_idle_eviction_watchdog())
 
@@ -205,6 +285,21 @@ async def lifespan(app: FastAPI):
                 state.unload_3d_engine()
             except Exception:
                 pass
+        if getattr(state, "video_engine", None) is not None:
+            try:
+                state.unload_video_engine()
+            except Exception:
+                pass
+        if getattr(state, "stt_engine", None) is not None:
+            try:
+                state.unload_stt_engine()
+            except Exception:
+                pass
+        if getattr(state, "tts_engine", None) is not None:
+            try:
+                state.unload_tts_engine()
+            except Exception:
+                pass
         reclaim_metal_memory()
         logger.info("TPM-MLX server shutdown complete.")
 
@@ -218,10 +313,12 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # Mount static assets, generated image outputs, and 3D models
+    # Mount static assets, generated image outputs, 3D models, videos, and audio
     app_instance.mount("/static", StaticFiles(directory=str(state.static_dir)), name="static")
     app_instance.mount("/images", StaticFiles(directory=str(state.images_dir)), name="images")
     app_instance.mount("/models_3d", StaticFiles(directory=str(state.models_3d_dir)), name="models_3d")
+    app_instance.mount("/videos", StaticFiles(directory=str(state.videos_dir)), name="videos")
+    app_instance.mount("/audio", StaticFiles(directory=str(state.audio_dir)), name="audio")
 
     # Enable CORS for integrations (Continue, VS Code, Browser Playground)
     app_instance.add_middleware(
@@ -239,6 +336,8 @@ def create_app() -> FastAPI:
     app_instance.include_router(images_router)
     app_instance.include_router(embeddings_router)
     app_instance.include_router(threed_router)
+    app_instance.include_router(video_router)
+    app_instance.include_router(audio_router)
 
     return app_instance
 

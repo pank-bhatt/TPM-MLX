@@ -2,14 +2,16 @@
 
 ![TPM-MLX vs Ollama Benchmarks](benchmarks/text/tpm_mlx_vs_ollama_benchmarks.png)
 
-**TPM-MLX (`tpm`)** is a zero-bloat, high-performance local inference engine designed specifically for Apple Silicon hardware. Powered by Apple’s native `mlx`, `mlx-lm`, and `mlx-vlm` Metal kernels, it achieves state-of-the-art throughput across **Text, Vision, Flow Matching Image Diffusion, 3D Mesh Synthesis, and Embeddings** by combining:
+**TPM-MLX (`tpm`)** is a zero-bloat, high-performance local inference engine designed specifically for Apple Silicon hardware. Powered by Apple’s native `mlx`, `mlx-lm`, `mlx-vlm`, `mlx-audio`, and `mlx-video` Metal kernels, it achieves state-of-the-art throughput across **Text, Vision, Flow Matching Image Diffusion, Video Generation, Audio (STT/TTS), 3D Mesh Synthesis, and Embeddings** by combining:
 - **Native Multi-Token Prediction (MTP) Self-Speculation** (up to **1.61× speedup** on 27B models).
 - **Zero-Config Dual-Backend Auto-Routing** (`mlx-lm` for pure LLMs + `mlx-vlm` for multimodal VLMs & Gemma 4).
 - **Pre-Allocated Static Key-Value (KV) Caching** (`PreAllocatedKVCache`) to eliminate GPU memory fragmentation.
 - **Live Streaming Reasoning Tag Normalizer** (`<think>` and `<|channel>thought`).
 - **Native Flow-Matching 2D Diffusion Engine** (**FLUX.2 Klein**, **Z-Image Turbo**, **Qwen-Image 2.1**, **Bonsai 4B**).
+- **Low-Memory Video Generation & AI Video Director v2** (**Wan2.2-14B Dual-Model MoE** with dynamic 4-step LightX2V LoRAs, **Wan2.1/Phantom**, **FastFrames-S**, **LTX-2** wrapper, multi-shot chaining & `ffmpeg xfade` transitions).
+- **Native Audio Subsystem (STT / TTS / Multimodal Audio)** (**Whisper**, **Chatterbox**, **Kokoro**, and multimodal audio chat via `mlx-audio` / `mlx-vlm`).
 - **Native 3D Mesh & Texture Synthesis Subsystem** (**Hunyuan3D 2.1** with Fast UV Bake & Multi-View PBR Paint).
-- **Safe Dynamic Memory Lifecycle & Idle Eviction Watchdog** with zero-RAM standby mode and explicit memory ejection (`POST /v1/unload`).
+- **Daemon Process Naming & Safe Dynamic Memory Lifecycle** (`tpm ps`, `GET /v1/status`, idle eviction watchdog, and explicit `POST /v1/unload`).
 - **OpenAI-Compatible REST API + Local Embeddings + Interactive Glassmorphic Web Playground** on port `2505`.
 
 ---
@@ -60,8 +62,24 @@
 * **Explicit Memory Ejection API & UI:** Instantly reclaim memory via `POST /v1/unload` or the **🧹 Free RAM** button in the Web Playground.
 * **Standby Zero-VRAM Mode (`--standby`):** Start the server with 0 MB active GPU memory; models load lazily on the first incoming request.
 
-### 9. 🔍 Local Dense Embeddings Subsystem
+### 9. 🎬 Native Video Generation & AI Video Director v2 (`Wan2.2-14B`)
+* **Dual-Model MoE Pipeline:** Sequential execution of `high_noise` and `low_noise` 14B experts with explicit Metal memory barriers, native `bf16` UMT5-XXL text encoding (`~11.96 GB`), chunked LoRA merging, and `256px / 24f` tiled VAE decoding (**`31.73 GB` peak RAM** vs `59.32 GB` unoptimized).
+* **Fast 4-Step Preset (`preset="fast"`):** Auto-attaches LightX2V rank-64 4-step LoRAs (`CFG=1.0`, `shift=5.0`, `~5m 10s` per 52-frame `640×368` clip on Apple Silicon). Set `TPM_LIGHTX2V_LORA_DIR`, `TPM_EXTRA_MODELS_DIRS`, or download `lightx2v/Wan2.2-Distill-Loras` to the Hugging Face cache.
+* **AI Video Director v2:** Style-first prompt ordering, selective `characters` cast-sheet injection, `dramatic_split` / `volumetric_rim` lighting presets, multi-shot chaining (`POST /v1/video/director/chain`), `ffmpeg xfade` transition previews (`POST /v1/video/director/preview_transition`), and per-shot `anchor_image_url` support.
+
+| Origami Phoenix (`5m 09s`, `31.72 GB`) | Alpine Train (`5m 14s`, `31.73 GB`) |
+| :---: | :---: |
+| [![Origami Phoenix](benchmarks/video/origami_phoenix.gif)](benchmarks/video/origami_phoenix.mp4) | [![Alpine Train](benchmarks/video/alpine_train.gif)](benchmarks/video/alpine_train.mp4) |
+
+> See full prompts, settings, and memory optimization breakdown in **[`benchmarks/video/README.md`](benchmarks/video/README.md)**.
+
+### 10. 🎙️ Native Audio Subsystem (STT / TTS / Multimodal Audio)
+* **OpenAI-Compatible Endpoints:** `POST /v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech` (`wav`/`mp3`/`pcm`/`flac`/`opus`), plus `/v1/audio/models/load` and `/unload`.
+* **Coexistence Policy:** STT (Whisper) and TTS (Chatterbox/Kokoro) coexist alongside LLMs/embeddings and evict cleanly when Image, 3D, or Video engines load.
+
+### 11. 🔍 Local Dense Embeddings & Daemon Monitoring
 * High-throughput local vector embeddings via standard OpenAI-compatible `POST /v1/embeddings` with dynamic batching.
+* **Process Naming & Status:** Live OS process titles (`tpm-mlx:{port} [loaded_models]`), `tpm ps` CLI command, and `GET /v1/status`.
 
 ---
 
@@ -106,7 +124,17 @@
 git clone https://github.com/pank-bhatt/TPM-MLX.git
 cd TPM-MLX
 uv pip install -e .
+
+# Optional extras:
+uv pip install -e ".[audio]"   # STT/TTS (mlx-audio, soundfile, scipy)
+uv pip install -e ".[video]"   # Video generation (mlx-video, imageio, ftfy)
+uv pip install -e ".[3d]"      # Hunyuan3D 2.1 mesh & texture synthesis
 ```
+
+### Optional Environment Variables
+* `TPM_EXTRA_MODELS_DIRS` — colon-separated extra local directories to scan for models (e.g. an external SSD).
+* `TPM_LIGHTX2V_LORA_DIR` — directory containing the LightX2V 4-step rank-64 LoRA pair for `preset="fast"` (also auto-detected under `TPM_EXTRA_MODELS_DIRS` or the HF cache).
+* `TPM_MLX_METAL_CACHE_LIMIT_GB` — Metal allocator cache limit (default `4.0` GB).
 
 ---
 

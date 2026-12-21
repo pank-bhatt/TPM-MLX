@@ -72,6 +72,8 @@ src/tpm_mlx/static/videos/**
 !src/tpm_mlx/static/videos/.gitkeep
 src/tpm_mlx/static/models_3d/**
 !src/tpm_mlx/static/models_3d/.gitkeep
+src/tpm_mlx/static/audio/**
+!src/tpm_mlx/static/audio/.gitkeep
 
 
 # Local internal plans and notes (never commit to public repo)

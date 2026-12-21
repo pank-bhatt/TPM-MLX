@@ -1,6 +1,6 @@
 [project]
 name = "tpm-mlx"
-version = "0.6.0"
+version = "0.7.0"
 description = "Zero-bloat, highly optimized Apple Silicon local inference engine featuring pre-allocated KV caches, zero-sync Metal pipelines, OpenAI API compliance, and a premium Web Playground."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -16,6 +16,7 @@ dependencies = [
     "orjson>=3.11.9",
     "pillow>=12.0.0,<13.0.0",
     "python-multipart>=0.0.9",
+    "setproctitle>=1.3.0",
     "transformers>=5.11.0",
     "uvicorn>=0.49.0",
 ]
@@ -31,6 +32,17 @@ dependencies = [
     "trimesh>=4.4.0",
     "xatlas>=0.0.9",
 ]
+audio = [
+    "mlx-audio>=0.2.0",
+    "soundfile>=0.13.0",
+    "scipy>=1.13.0",
+]
+video = [
+    "mlx-video>=0.0.1",
+    "imageio>=2.38.0",
+    "imageio-ffmpeg>=0.8.0",
+    "ftfy>=6.3.0",
+]
 
 [project.scripts]
 tpm = "tpm_mlx.cli:main"
@@ -43,3 +55,12 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.0.3",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["benchmarks"]
+cache_dir = "/tmp/.pytest_cache"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::UserWarning",
+]
+
