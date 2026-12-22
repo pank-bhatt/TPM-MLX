@@ -165,6 +165,8 @@ async def chat_completions(req: ChatCompletionRequest):
                     await asyncio.shield(load_task)
                     current_engine = state.engine
                     current_model_id = state.loaded_model_id
+                except (state.EngineBusyError, state.MemoryAdmissionError):
+                    raise
                 except Exception as load_err:
                     logger.error(f"On-demand auto-load of {target_model} failed: {load_err}")
                     raise HTTPException(status_code=500, detail=f"Failed to auto-load model '{target_model}': {load_err}")

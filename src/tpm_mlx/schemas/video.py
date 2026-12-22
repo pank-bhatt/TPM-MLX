@@ -1,5 +1,6 @@
 """Pydantic schemas for Video Generation and AI Video Director endpoints."""
 
+import os
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
@@ -274,8 +275,8 @@ class SceneDirectorRequest(BaseModel):
         description="Cinematographic optical and camera motion parameters",
     )
     anchor_model: Optional[str] = Field(
-        default="flux2-klein-4b",
-        description="Image model for Stage 1 keyframing ('flux2-klein-4b', 'qwen-image-2.1-turbo', 'bonsai')",
+        default_factory=lambda: os.environ.get("TPM_DEFAULT_ANCHOR_MODEL", "OsaurusAI/Qwen-Image-2.1-Turbo-mflux-4bit"),
+        description="Image model for Stage 1 keyframing (override via TPM_DEFAULT_ANCHOR_MODEL)",
     )
     video_model: Optional[str] = Field(
         default="mlx-community/Phantom-Wan-1.3B",

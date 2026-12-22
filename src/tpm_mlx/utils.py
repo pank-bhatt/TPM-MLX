@@ -145,33 +145,146 @@ def get_active_memory_gb() -> float:
     return mx.get_peak_memory() / 1e9
 
 
-def configure_metal_memory(cache_limit_gb: Optional[float] = None) -> None:
-    """Configures MLX Metal allocator cache limit to avoid unbounded buffer retention.
+def get_total_memory_gb() -> Optional[float]:
+    """Returns total physical Unified Memory in gigabytes."""
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return (pages * page_size) / (1024 ** 3)
+    except Exception:
+        pass
+    return None
 
-    Defaults to 4.0 GB (or TPM_MLX_METAL_CACHE_LIMIT_GB env var). Setting a finite
-    cache limit ensures that deallocated buffers during multi-step diffusion and joint
-    cross-attention are actively returned to macOS instead of ballooning up to the system RAM.
+
+def get_process_rss_gb() -> float:
+    """Returns current process Resident Set Size (RSS) in gigabytes."""
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            ["ps", "-o", "rss=", "-p", str(os.getpid())],
+            text=True,
+            timeout=1.5,
+        ).strip()
+        if out:
+            return int(out) / (1024 ** 2)
+    except Exception:
+        pass
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # macOS reports ru_maxrss in bytes; Linux reports KiB
+        return (rss / (1024 ** 3)) if sys.platform == "darwin" else (rss / (1024 ** 2))
+    except Exception:
+        return 0.0
+
+
+def get_available_memory_gb() -> Optional[float]:
+    """Estimates currently reclaimable/free physical RAM on macOS via vm_stat (GB)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import re
+        import subprocess
+        out = subprocess.check_output(["vm_stat"], text=True, timeout=1.5)
+        m_page = re.search(r"page size of (\d+) bytes", out)
+        page_size = int(m_page.group(1)) if m_page else 16384
+        reclaimable_keys = (
+            "Pages free",
+            "Pages inactive",
+            "Pages speculative",
+            "Pages purgeable",
+        )
+        total_pages = 0
+        for key in reclaimable_keys:
+            m = re.search(rf"{re.escape(key)}:\s+(\d+)\.", out)
+            if m:
+                total_pages += int(m.group(1))
+        if total_pages > 0:
+            return (total_pages * page_size) / (1024 ** 3)
+    except Exception:
+        pass
+    return None
+
+
+def estimate_required_memory_gb(modality: str, model_id: Optional[str] = None) -> float:
+    """Conservative active RAM estimate (GB) used by the pre-load admission check."""
+    lower = (model_id or "").lower()
+    if modality == "video":
+        if "wan2.2" in lower or "wan22" in lower or "a14b" in lower:
+            return 28.0
+        if "ltx" in lower:
+            return 32.0
+        return 10.0
+    if modality == "3d":
+        return 16.0
+    if modality == "image":
+        if "9b" in lower or "qwen-image" in lower:
+            return 14.0
+        return 10.0
+    if modality == "text":
+        if any(k in lower for k in ("70b", "72b", "65b")):
+            return 42.0
+        if any(k in lower for k in ("35b", "32b", "30b", "27b", "26b")):
+            return 20.0
+        if any(k in lower for k in ("14b", "13b", "12b")):
+            return 10.0
+        return 5.0
+    return 4.0
+
+
+def configure_metal_memory(
+    cache_limit_gb: Optional[float] = None,
+    memory_limit_gb: Optional[float] = None,
+) -> None:
+    """Configures MLX Metal allocator cache limit AND active memory ceiling.
+
+    Cache limit defaults to 4.0 GB (TPM_MLX_METAL_CACHE_LIMIT_GB).
+    Active memory limit defaults to 80% of physical RAM (TPM_MLX_MEMORY_LIMIT_GB)
+    so a runaway allocation raises an exception instead of triggering a macOS Jetsam storm.
     """
     import mlx.core as mx
-    env_limit = os.environ.get("TPM_MLX_METAL_CACHE_LIMIT_GB")
-    target_gb = float(env_limit) if env_limit is not None else (cache_limit_gb if cache_limit_gb is not None else 4.0)
-    if target_gb <= 0:
-        return
-    try:
-        limit_bytes = int(target_gb * 1024 * 1024 * 1024)
-        if hasattr(mx, "set_cache_limit"):
-            mx.set_cache_limit(limit_bytes)
-        elif hasattr(mx, "metal") and hasattr(mx.metal, "set_cache_limit"):
-            mx.metal.set_cache_limit(limit_bytes)
-        logger.info(f"Configured MLX Metal cache limit to {target_gb:.1f} GB")
-    except Exception as e:
-        logger.debug(f"Could not configure MLX Metal cache limit: {e}")
+    env_cache = os.environ.get("TPM_MLX_METAL_CACHE_LIMIT_GB")
+    target_cache_gb = float(env_cache) if env_cache is not None else (cache_limit_gb if cache_limit_gb is not None else 4.0)
+    if target_cache_gb > 0:
+        try:
+            limit_bytes = int(target_cache_gb * 1024 * 1024 * 1024)
+            if hasattr(mx, "set_cache_limit"):
+                mx.set_cache_limit(limit_bytes)
+            elif hasattr(mx, "metal") and hasattr(mx.metal, "set_cache_limit"):
+                mx.metal.set_cache_limit(limit_bytes)
+            logger.info(f"Configured MLX Metal cache limit to {target_cache_gb:.1f} GB")
+        except Exception as e:
+            logger.debug(f"Could not configure MLX Metal cache limit: {e}")
+
+    env_mem = os.environ.get("TPM_MLX_MEMORY_LIMIT_GB")
+    if env_mem is not None:
+        target_mem_gb: Optional[float] = float(env_mem)
+    elif memory_limit_gb is not None:
+        target_mem_gb = memory_limit_gb
+    else:
+        total_gb = get_total_memory_gb()
+        target_mem_gb = round(total_gb * 0.80, 1) if total_gb else None
+
+    if target_mem_gb and target_mem_gb > 0:
+        try:
+            mem_bytes = int(target_mem_gb * 1024 * 1024 * 1024)
+            if hasattr(mx, "set_memory_limit"):
+                mx.set_memory_limit(mem_bytes)
+                logger.info(f"Configured MLX active memory limit to {target_mem_gb:.1f} GB")
+            elif hasattr(mx, "metal") and hasattr(mx.metal, "set_memory_limit"):
+                mx.metal.set_memory_limit(mem_bytes)
+                logger.info(f"Configured MLX active memory limit to {target_mem_gb:.1f} GB")
+        except Exception as e:
+            logger.debug(f"Could not configure MLX active memory limit: {e}")
 
 
 def reclaim_metal_memory() -> None:
     """Immediately flushes freed intermediate tensors and returns Metal pool buffers to macOS."""
     import mlx.core as mx
     try:
+        # Double collect breaks cyclic Python references retaining MLX/Metal arrays
+        gc.collect()
         gc.collect()
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()

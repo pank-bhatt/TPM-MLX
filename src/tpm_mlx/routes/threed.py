@@ -101,6 +101,8 @@ async def generate_3d(
     except FileNotFoundError as fnf:
         logger.error(f"3D image input not found: {fnf}")
         raise HTTPException(status_code=400, detail=str(fnf))
+    except (state.EngineBusyError, state.MemoryAdmissionError):
+        raise
     except ValueError as ve:
         logger.error(f"3D validation error: {ve}")
         raise HTTPException(status_code=422, detail=str(ve))

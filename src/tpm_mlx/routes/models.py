@@ -415,6 +415,8 @@ async def load_model_endpoint(req: LoadModelRequest):
             status_code=499,
             detail=f"Client disconnected; model {req.model} is continuing to load in background."
         )
+    except (state.EngineBusyError, state.MemoryAdmissionError):
+        raise
     except Exception as e:
         logger.error(f"Error loading model {req.model}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -431,7 +433,7 @@ async def load_image_model_endpoint(req: LoadImageModelRequest):
 async def unload_models_endpoint(req: Optional[dict] = None):
     """Explicitly evicts active idle models from Unified Memory.
 
-    Accepts optional {"modality": "all" | "3d" | "image" | "text" | "embedding"}.
+    Accepts optional {"modality": "all" | "3d" | "image" | "video" | "text" | "embedding" | "audio" | "stt" | "tts"}.
     Defaults to 'all'.
     """
     modality = (req or {}).get("modality", "all").lower() if req else "all"
@@ -452,6 +454,13 @@ async def unload_models_endpoint(req: Optional[dict] = None):
         async with state.image_loading_lock:
             await loop.run_in_executor(state.mlx_executor, state.unload_image_engine)
             unloaded.append("image")
+
+    if modality in ("all", "video") and state.video_engine is not None:
+        if state.busy_counts.get("video", 0) > 0:
+            raise HTTPException(status_code=409, detail="Cannot unload video engine while generation is actively running.")
+        async with state.video_loading_lock:
+            await loop.run_in_executor(state.mlx_executor, state.unload_video_engine)
+            unloaded.append("video")
 
     if modality in ("all", "text") and state.engine is not None:
         if state.busy_counts.get("text", 0) > 0:
@@ -495,18 +504,19 @@ async def unload_models_endpoint(req: Optional[dict] = None):
 
 @router.get("/status")
 async def get_daemon_status():
-    """Returns server port, PID, process title, loaded models, and active Unified Memory."""
-    from tpm_mlx.utils import update_process_title
+    """Returns server port, PID, process title, loaded models, busy counts, and memory telemetry."""
+    from tpm_mlx.utils import get_available_memory_gb, get_process_rss_gb, update_process_title
     port = int(os.environ.get("TPM_PORT", "2505"))
     active_models = {
         "text": state.loaded_model_id,
-        "image": getattr(state.image_engine, "model_name", None) if state.image_engine else None,
-        "video": getattr(state.video_engine, "model_id", None) if state.video_engine else None,
-        "3d": getattr(state.three_d_engine, "model_name", None) if state.three_d_engine else None,
+        "image": state.loaded_image_model_id or (getattr(state.image_engine, "model_id", None) if state.image_engine else None),
+        "video": state.loaded_video_model_id or (getattr(state.video_engine, "model_id", None) if state.video_engine else None),
+        "3d": state.loaded_3d_model_id or (getattr(state.three_d_engine, "model_id", None) if state.three_d_engine else None),
         "embedding": getattr(state.embedding_engine, "model_path", None) if state.embedding_engine else None,
         "stt": getattr(state, "loaded_stt_model_id", None) if state.stt_engine else None,
         "tts": getattr(state, "loaded_tts_model_id", None) if state.tts_engine else None,
     }
+    avail_gb = get_available_memory_gb()
     cur_title = update_process_title(port=port)
     return JSONResponse(content={
         "status": "healthy",
@@ -514,6 +524,10 @@ async def get_daemon_status():
         "pid": os.getpid(),
         "process_title": cur_title,
         "active_models": active_models,
+        "busy_counts": dict(state.busy_counts),
+        "is_loading": bool(state.is_loading),
         "active_memory_gb": round(get_active_memory_gb(), 2),
+        "rss_gb": round(get_process_rss_gb(), 2),
+        "available_memory_gb": round(avail_gb, 2) if avail_gb is not None else None,
     })
 

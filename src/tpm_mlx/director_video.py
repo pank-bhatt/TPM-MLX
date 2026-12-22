@@ -550,6 +550,21 @@ class SceneDirectorPipeline:
 
     def __init__(self):
         self.active_tasks: Dict[str, SceneDirectorResponse] = {}
+        # Strict FIFO lock so overlapping async Scene Director jobs never leapfrog Stage 1 / Stage 2
+        self._pipeline_lock = asyncio.Lock()
+        self._cancelled_tasks: set[str] = set()
+
+    def request_cancel(self, task_id: str) -> None:
+        """Marks a queued or running Director task for cooperative cancellation."""
+        self._cancelled_tasks.add(task_id)
+        logger.info(f"Cancellation requested for Director task '{task_id}'.")
+
+    def is_cancelled(self, task_id: Optional[str]) -> bool:
+        return bool(task_id and task_id in self._cancelled_tasks)
+
+    def _clear_cancel(self, task_id: Optional[str]) -> None:
+        if task_id:
+            self._cancelled_tasks.discard(task_id)
 
     async def execute_scene(
         self,
@@ -557,7 +572,20 @@ class SceneDirectorPipeline:
         task_id: Optional[str] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> SceneDirectorResponse:
-        """Executes the full two-stage generation pipeline."""
+        """Executes the full two-stage generation pipeline (strictly serialized FIFO)."""
+        if self._pipeline_lock.locked():
+            logger.info(f"Scene Director job '{task_id or 'sync'}' queued behind active GPU job...")
+            if progress_cb:
+                progress_cb(0.02, "queued")
+        async with self._pipeline_lock:
+            return await self._execute_scene_locked(req, task_id=task_id, progress_cb=progress_cb)
+
+    async def _execute_scene_locked(
+        self,
+        req: SceneDirectorRequest,
+        task_id: Optional[str] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> SceneDirectorResponse:
         shot_id = task_id or f"shot_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         t_start = time.perf_counter()
 
@@ -603,6 +631,11 @@ class SceneDirectorPipeline:
                 logger.info(f"fit_video_to_audio: aligned num_frames {req.num_frames} -> {target_num_frames} ({audio_dur:.2f}s audio)")
 
         # Stage 1: Anchor Keyframe Generation
+        if self.is_cancelled(shot_id):
+            self._clear_cancel(shot_id)
+            resp.status = "cancelled"
+            resp.stage = "cancelled"
+            return resp
         anchor_image_path = None
         if req.anchor_image_url:
             logger.info(f"Using user-supplied anchor image: {req.anchor_image_url}")
@@ -644,6 +677,11 @@ class SceneDirectorPipeline:
             logger.info(f"Memory Gate cleared: Active memory at {get_active_memory_gb():.2f} GB RAM.")
 
         # Stage 2: Kinematic Video Synthesis
+        if self.is_cancelled(shot_id):
+            self._clear_cancel(shot_id)
+            resp.status = "cancelled"
+            resp.stage = "cancelled"
+            return resp
         resp.stage = "video_generation"
         if progress_cb:
             progress_cb(0.5, f"Synthesizing Kinematic Video ({req.video_model})")
@@ -742,7 +780,20 @@ class SceneDirectorPipeline:
         task_id: Optional[str] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> ChainedDirectorResponse:
-        """Executes a multi-shot chained cinematic sequence with sequential memory barriers."""
+        """Executes a multi-shot chained cinematic sequence (strictly serialized FIFO)."""
+        if self._pipeline_lock.locked():
+            logger.info(f"Chained Director job '{task_id or 'sync'}' queued behind active GPU job...")
+            if progress_cb:
+                progress_cb(0.01, "queued")
+        async with self._pipeline_lock:
+            return await self._execute_chained_sequence_locked(req, task_id=task_id, progress_cb=progress_cb)
+
+    async def _execute_chained_sequence_locked(
+        self,
+        req: ChainedDirectorRequest,
+        task_id: Optional[str] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> ChainedDirectorResponse:
         chain_id = task_id or f"chain_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         t_start = time.perf_counter()
         total_shots = len(req.shots)
@@ -775,6 +826,19 @@ class SceneDirectorPipeline:
         max_peak_mem_gb = 0.0
 
         for idx, shot in enumerate(req.shots):
+            if self.is_cancelled(chain_id):
+                self._clear_cancel(chain_id)
+                logger.info(f"Chained sequence '{chain_id}' cancelled before shot {idx+1}/{total_shots}.")
+                return ChainedDirectorResponse(
+                    created=int(time.time()),
+                    task_id=chain_id,
+                    status="cancelled",
+                    narrative_concept=req.narrative_concept,
+                    shots=shot_results,
+                    total_frames=sum(s.total_frames for s in shot_results),
+                    total_duration_s=round(sum(s.duration_s for s in shot_results), 2),
+                    progress=round(idx / max(total_shots, 1), 2),
+                )
             shot_task_id = f"{chain_id}_shot_{idx+1:02d}"
             pct_base = idx / total_shots
             if progress_cb:

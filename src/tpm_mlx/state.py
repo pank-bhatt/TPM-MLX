@@ -14,18 +14,52 @@ import logging
 from contextlib import contextmanager
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional, Any, Dict
+from typing import Optional, Any, Dict, List
 
 import mlx.core as mx
 
 from tpm_mlx.engine import MLXEngine
 from tpm_mlx.utils import (
+    estimate_required_memory_gb,
     get_active_memory_gb,
+    get_available_memory_gb,
     get_cached_models,
     get_logger,
+    get_process_rss_gb,
     reclaim_metal_memory,
     update_process_title,
 )
+
+
+class EngineBusyError(RuntimeError):
+    """Raised when a model transition would evict another modality currently running inference."""
+
+    def __init__(self, modality: str, busy_count: int, requested_modality: str = ""):
+        self.modality = modality
+        self.busy_count = busy_count
+        self.requested_modality = requested_modality
+        super().__init__(
+            f"GPU busy: cannot load '{requested_modality or 'model'}' while '{modality}' "
+            f"has {busy_count} active inference job(s). Retry once finished."
+        )
+
+
+class MemoryAdmissionError(RuntimeError):
+    """Raised when available system RAM is insufficient to safely load a heavy model."""
+
+    def __init__(self, model_id: str, required_gb: float, available_gb: float, headroom_gb: float):
+        self.model_id = model_id
+        self.required_gb = required_gb
+        self.available_gb = available_gb
+        self.headroom_gb = headroom_gb
+        super().__init__(
+            f"Insufficient free RAM to load '{model_id}': "
+            f"available={available_gb:.1f} GB < required={required_gb:.1f} GB + headroom={headroom_gb:.1f} GB."
+        )
+
+
+# Single global lock serializing cross-modality model load/eviction transitions
+engine_transition_lock = asyncio.Lock()
 
 logger = get_logger("state")
 
@@ -236,6 +270,56 @@ def is_image_repo(repo_id: Optional[str]) -> bool:
     )
 
 
+def _check_memory_admission(modality: str, model_id: Optional[str]) -> None:
+    """Fails fast with MemoryAdmissionError if loading would risk a Jetsam kill storm."""
+    if os.environ.get("TPM_DISABLE_MEMORY_ADMISSION", "").strip() in ("1", "true", "yes"):
+        return
+    headroom_gb = float(os.environ.get("TPM_MIN_HEADROOM_GB", "8.0"))
+    if headroom_gb <= 0:
+        return
+    avail_gb = get_available_memory_gb()
+    if avail_gb is None:
+        return
+    required_gb = estimate_required_memory_gb(modality, model_id)
+    if avail_gb < required_gb + headroom_gb:
+        logger.warning(
+            f"Memory admission rejected '{model_id}' ({modality}): "
+            f"available={avail_gb:.1f} GB < required={required_gb:.1f} GB + headroom={headroom_gb:.1f} GB "
+            f"(Active={get_active_memory_gb():.2f} GB, RSS={get_process_rss_gb():.2f} GB)."
+        )
+        raise MemoryAdmissionError(model_id or modality, required_gb, avail_gb, headroom_gb)
+
+
+def _ensure_other_engines_evictable_and_unload(keep: str, target_model: Optional[str] = None) -> None:
+    """Checks busy_counts before evicting conflicting modalities, then enforces free-RAM admission."""
+    conflicts: List[tuple] = []
+    if keep != "text" and engine is not None:
+        conflicts.append(("text", unload_text_engine))
+    if keep != "image" and image_engine is not None:
+        conflicts.append(("image", unload_image_engine))
+    if keep != "3d" and three_d_engine is not None:
+        conflicts.append(("3d", unload_3d_engine))
+    if keep != "video" and video_engine is not None:
+        conflicts.append(("video", unload_video_engine))
+    if keep in ("3d", "video") and embedding_engine is not None:
+        conflicts.append(("embedding", unload_embedding_engine))
+    if keep in ("image", "3d", "video"):
+        if stt_engine is not None:
+            conflicts.append(("audio_stt", unload_stt_engine))
+        if tts_engine is not None:
+            conflicts.append(("audio_tts", unload_tts_engine))
+
+    for mod, _ in conflicts:
+        cnt = busy_counts.get(mod, 0)
+        if cnt > 0:
+            raise EngineBusyError(modality=mod, busy_count=cnt, requested_modality=keep)
+
+    for _, unload_fn in conflicts:
+        unload_fn()
+
+    _check_memory_admission(keep, target_model)
+
+
 def unload_text_engine() -> None:
     """
     Unloads active LLM/VLM text engine and flushes Unified Memory and Metal GPU caches.
@@ -247,17 +331,32 @@ def unload_text_engine() -> None:
         engine = None
         loaded_model_id = None
         loaded_draft_model_id = None
-        try:
-            del old_engine.model
-            del old_engine.processor
-            del old_engine.drafter
-            del old_engine.tokenizer
-        except Exception:
-            pass
+        for attr in (
+            "model",
+            "processor",
+            "draft_model",
+            "drafter",
+            "mtp_head",
+            "tokenizer",
+            "config",
+            "cache",
+            "kv_cache",
+            "prompt_cache",
+            "masked_embedding",
+        ):
+            if hasattr(old_engine, attr):
+                try:
+                    setattr(old_engine, attr, None)
+                    delattr(old_engine, attr)
+                except Exception:
+                    pass
         del old_engine
         reclaim_metal_memory()
         update_process_title()
-        logger.info(f"Text engine evicted. Active Unified Memory: {get_active_memory_gb():.2f} GB")
+        logger.info(
+            f"Text engine evicted. Active Unified Memory: {get_active_memory_gb():.2f} GB, "
+            f"RSS: {get_process_rss_gb():.2f} GB"
+        )
 
 
 def unload_image_engine() -> None:
@@ -277,6 +376,10 @@ def unload_image_engine() -> None:
         del old_img
         reclaim_metal_memory()
         update_process_title()
+        logger.info(
+            f"Image engine evicted. Active Unified Memory: {get_active_memory_gb():.2f} GB, "
+            f"RSS: {get_process_rss_gb():.2f} GB"
+        )
 
 
 def unload_3d_engine() -> None:
@@ -296,7 +399,10 @@ def unload_3d_engine() -> None:
         del old_3d
         reclaim_metal_memory()
         update_process_title()
-        logger.info(f"3D engine evicted. Active Unified Memory: {get_active_memory_gb():.2f} GB")
+        logger.info(
+            f"3D engine evicted. Active Unified Memory: {get_active_memory_gb():.2f} GB, "
+            f"RSS: {get_process_rss_gb():.2f} GB"
+        )
 
 
 def unload_video_engine() -> None:
@@ -316,7 +422,10 @@ def unload_video_engine() -> None:
         del old_vid
         reclaim_metal_memory()
         update_process_title()
-        logger.info(f"Video engine evicted. Active Unified Memory: {get_active_memory_gb():.2f} GB")
+        logger.info(
+            f"Video engine evicted. Active Unified Memory: {get_active_memory_gb():.2f} GB, "
+            f"RSS: {get_process_rss_gb():.2f} GB"
+        )
 
 
 def unload_stt_engine() -> None:
@@ -356,17 +465,148 @@ def unload_tts_engine() -> None:
 
 
 
-def evict_peer_instance(port: int = 2506) -> None:
-    """Non-blocking cross-daemon eviction request to reclaim external heavy engine VRAM."""
+def get_peer_ports() -> List[int]:
+    """Parses configured peer daemon ports from TPM_PEER_PORTS, excluding self port."""
+    raw = os.environ.get("TPM_PEER_PORTS", "").strip()
+    if not raw:
+        return []
     try:
-        import urllib.request
-        req = urllib.request.Request(
+        self_port = int(os.environ.get("TPM_PORT", "2505"))
+    except ValueError:
+        self_port = 2505
+    ports: List[int] = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            p = int(tok)
+        except ValueError:
+            continue
+        if p != self_port and p not in ports:
+            ports.append(p)
+    return ports
+
+
+@contextmanager
+def cross_daemon_gpu_lock(requested_modality: str = ""):
+    """Advisory inter-process lock serializing heavy model transitions across daemons."""
+    if os.environ.get("TPM_DISABLE_GPU_LOCK", "").strip() in ("1", "true", "yes"):
+        yield
+        return
+    import fcntl
+    lock_path = os.environ.get("TPM_GPU_LOCK_PATH", "/tmp/tpm_mlx_heavy_gpu.lock")
+    fh = open(lock_path, "a+")
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise EngineBusyError(
+                modality="peer:lock",
+                busy_count=1,
+                requested_modality=requested_modality,
+            )
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        fh.close()
+
+
+def _http_json(url: str, method: str = "GET", payload: Optional[bytes] = None, timeout: float = 2.0) -> tuple[int, dict]:
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    headers = {"User-Agent": "TPM-MLX-Peer-Coord/0.7.0"}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=payload, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="ignore")
+            return resp.status, (_json.loads(body) if body else {})
+    except urllib.error.HTTPError as he:
+        body = he.read().decode("utf-8", errors="ignore") if he.fp else ""
+        try:
+            data = _json.loads(body) if body else {}
+        except Exception:
+            data = {}
+        return he.code, data
+
+
+def coordinate_peers_before_load(keep: str, target_model: Optional[str] = None) -> None:
+    """Bidirectionally checks peer TPM-MLX daemons before loading a heavy model.
+
+    - If any peer reports active inference on a conflicting/heavy modality (or is mid-load),
+      raises EngineBusyError (mapped to HTTP 503 Retry-After: 30) instead of thrashing RAM.
+    - If a peer is idle with loaded models, sends POST /v1/unload and verifies HTTP 200.
+    """
+    if os.environ.get("TPM_DISABLE_PEER_COORD", "").strip() in ("1", "true", "yes"):
+        return
+    peers = get_peer_ports()
+    if not peers:
+        return
+
+    for port in peers:
+        try:
+            code, status_data = _http_json(f"http://127.0.0.1:{port}/v1/status", method="GET", timeout=1.5)
+        except Exception as e:
+            logger.debug(f"Peer coordination: port {port} offline or unreachable ({e})")
+            continue
+
+        if code != 200:
+            continue
+
+        peer_busy = status_data.get("busy_counts") or {}
+        if status_data.get("is_loading"):
+            raise EngineBusyError(modality=f"peer:{port}:loading", busy_count=1, requested_modality=keep)
+
+        for mod, cnt in peer_busy.items():
+            if int(cnt or 0) > 0:
+                if keep in ("video", "image", "3d") or mod in ("video", "image", "3d", "text"):
+                    raise EngineBusyError(
+                        modality=f"peer:{port}:{mod}",
+                        busy_count=int(cnt),
+                        requested_modality=keep,
+                    )
+
+        active_models = status_data.get("active_models") or {}
+        has_loaded = any(v for v in active_models.values())
+        if not has_loaded:
+            continue
+
+        try:
+            ucode, _ = _http_json(
+                f"http://127.0.0.1:{port}/v1/unload",
+                method="POST",
+                payload=b'{"modality": "all"}',
+                timeout=5.0,
+            )
+            if ucode == 409:
+                raise EngineBusyError(modality=f"peer:{port}:busy", busy_count=1, requested_modality=keep)
+            if ucode != 200:
+                logger.warning(f"Peer port {port} unload returned HTTP {ucode} before loading '{target_model}'")
+            else:
+                logger.info(f"Peer port {port} evicted cleanly (HTTP 200) before loading '{keep}' ({target_model}).")
+        except EngineBusyError:
+            raise
+        except Exception as e:
+            logger.warning(f"Peer coordination: failed unloading idle port {port}: {e}")
+
+
+def evict_peer_instance(port: int = 2506) -> None:
+    """Backwards-compatible single-peer eviction helper."""
+    try:
+        code, _ = _http_json(
             f"http://127.0.0.1:{port}/v1/unload",
-            data=b'{"modality": "all"}',
-            headers={"Content-Type": "application/json", "User-Agent": "TPM-MLX-Peer-Evict/0.5.0"}
+            method="POST",
+            payload=b'{"modality": "all"}',
+            timeout=1.5,
         )
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            logger.info(f"Cross-daemon eviction sent to port {port}: status={resp.status}")
+        logger.info(f"Cross-daemon eviction sent to port {port}: status={code}")
     except Exception as e:
         logger.debug(f"Cross-daemon eviction notice (port {port} offline or idle: {e})")
 
@@ -384,22 +624,14 @@ async def get_or_load_image_engine(model_id: Optional[str] = None) -> Any:
     if image_engine is not None and loaded_image_model_id == target_model:
         return image_engine
 
-    async with image_loading_lock:
+    async with engine_transition_lock, image_loading_lock:
         if image_engine is not None and loaded_image_model_id == target_model:
             return image_engine
 
-        # Mutual Unload: Free active text, 3D, video, and audio engines before loading diffusion model
-        if engine is not None:
-            unload_text_engine()
-        if three_d_engine is not None:
-            unload_3d_engine()
-        if video_engine is not None:
-            unload_video_engine()
-        if stt_engine is not None and busy_counts.get("audio_stt", 0) == 0:
-            unload_stt_engine()
-        if tts_engine is not None and busy_counts.get("audio_tts", 0) == 0:
-            unload_tts_engine()
-        evict_peer_instance(2506)
+        # Mutual Unload + Cross-Daemon Coordination + Free-RAM Admission (under advisory lock)
+        with cross_daemon_gpu_lock("image"):
+            coordinate_peers_before_load(keep="image", target_model=target_model)
+            _ensure_other_engines_evictable_and_unload(keep="image", target_model=target_model)
 
         logger.info(f"Loading image engine with model: {target_model}...")
 
@@ -464,7 +696,7 @@ async def load_engine(
         logger.info(f"Model {model_id} is already loading in background; attaching to active task...")
         return await asyncio.shield(loading_task)
 
-    async with model_loading_lock:
+    async with engine_transition_lock, model_loading_lock:
         # Re-check inside lock
         if (
             engine is not None
@@ -474,13 +706,10 @@ async def load_engine(
         ):
             return engine
 
-        # Mutual Unload: Free active image diffusion, 3D, and video engines before loading text model
-        if image_engine is not None:
-            unload_image_engine()
-        if three_d_engine is not None:
-            unload_3d_engine()
-        if video_engine is not None:
-            unload_video_engine()
+        # Mutual Unload + Cross-Daemon Coordination + Free-RAM Admission (under advisory lock)
+        with cross_daemon_gpu_lock("text"):
+            coordinate_peers_before_load(keep="text", target_model=model_id)
+            _ensure_other_engines_evictable_and_unload(keep="text", target_model=model_id)
 
         is_loading = True
         loading_model_id = model_id
@@ -497,13 +726,25 @@ async def load_engine(
         loaded_draft_model_id = None
 
         if old_engine is not None:
-            try:
-                del old_engine.model
-                del old_engine.processor
-                del old_engine.drafter
-                del old_engine.tokenizer
-            except Exception:
-                pass
+            for attr in (
+                "model",
+                "processor",
+                "draft_model",
+                "drafter",
+                "mtp_head",
+                "tokenizer",
+                "config",
+                "cache",
+                "kv_cache",
+                "prompt_cache",
+                "masked_embedding",
+            ):
+                if hasattr(old_engine, attr):
+                    try:
+                        setattr(old_engine, attr, None)
+                        delattr(old_engine, attr)
+                    except Exception:
+                        pass
             del old_engine
 
         def init_engine():
@@ -657,24 +898,14 @@ async def get_or_load_3d_engine(model_id: Optional[str] = None) -> Any:
     if three_d_engine is not None and loaded_3d_model_id == target_model:
         return three_d_engine
 
-    async with three_d_loading_lock:
+    async with engine_transition_lock, three_d_loading_lock:
         if three_d_engine is not None and loaded_3d_model_id == target_model:
             return three_d_engine
 
-        # Mutual Unload: Free active text, image, video, embedding, and audio engines
-        if engine is not None:
-            unload_text_engine()
-        if image_engine is not None:
-            unload_image_engine()
-        if video_engine is not None:
-            unload_video_engine()
-        if embedding_engine is not None:
-            unload_embedding_engine()
-        if stt_engine is not None and busy_counts.get("audio_stt", 0) == 0:
-            unload_stt_engine()
-        if tts_engine is not None and busy_counts.get("audio_tts", 0) == 0:
-            unload_tts_engine()
-        evict_peer_instance(2506)
+        # Mutual Unload + Cross-Daemon Coordination + Free-RAM Admission (under advisory lock)
+        with cross_daemon_gpu_lock("3d"):
+            coordinate_peers_before_load(keep="3d", target_model=target_model)
+            _ensure_other_engines_evictable_and_unload(keep="3d", target_model=target_model)
 
         logger.info(f"Loading 3D engine with model: {target_model}...")
 
@@ -716,24 +947,14 @@ async def get_or_load_video_engine(model_id: Optional[str] = None) -> Any:
     if video_engine is not None and loaded_video_model_id == target_model:
         return video_engine
 
-    async with video_loading_lock:
+    async with engine_transition_lock, video_loading_lock:
         if video_engine is not None and loaded_video_model_id == target_model:
             return video_engine
 
-        # Mutual Unload: Free other heavy active engines
-        if engine is not None:
-            unload_text_engine()
-        if image_engine is not None:
-            unload_image_engine()
-        if three_d_engine is not None:
-            unload_3d_engine()
-        if embedding_engine is not None:
-            unload_embedding_engine()
-        if stt_engine is not None and busy_counts.get("audio_stt", 0) == 0:
-            unload_stt_engine()
-        if tts_engine is not None and busy_counts.get("audio_tts", 0) == 0:
-            unload_tts_engine()
-        evict_peer_instance(2506)
+        # Mutual Unload + Cross-Daemon Coordination + Free-RAM Admission (under advisory lock)
+        with cross_daemon_gpu_lock("video"):
+            coordinate_peers_before_load(keep="video", target_model=target_model)
+            _ensure_other_engines_evictable_and_unload(keep="video", target_model=target_model)
 
         logger.info(f"Loading Video engine with model: {target_model}...")
 

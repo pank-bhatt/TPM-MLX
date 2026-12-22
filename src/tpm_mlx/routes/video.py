@@ -175,6 +175,9 @@ async def generate_video(
 
         response = await loop.run_in_executor(state.mlx_executor, _run_generation)
         return response
+    except (state.EngineBusyError, state.MemoryAdmissionError) as be:
+        logger.warning(f"Video generation deferred: {be}")
+        raise HTTPException(status_code=503, detail=str(be), headers={"Retry-After": "30"})
     except ValueError as ve:
         logger.error(f"Video validation error: {ve}")
         raise HTTPException(status_code=422, detail=str(ve))
@@ -221,6 +224,17 @@ async def plan_scene_director(req: SceneDirectorRequest) -> DirectorTreatment:
     return distill_director_treatment(req.scene_prompt, cinema, parent_ctx)
 
 
+def _precheck_async_director_admission(target_model: Optional[str]) -> None:
+    """Fails fast with HTTP 503 before returning 202 if a non-video modality holds the GPU or RAM is critically low."""
+    for mod in ("text", "image", "3d"):
+        cnt = state.busy_counts.get(mod, 0)
+        if cnt > 0:
+            raise state.EngineBusyError(modality=mod, busy_count=cnt, requested_modality="video")
+    # If another video job is already running/queued, allow FIFO queueing behind _pipeline_lock
+    if state.busy_counts.get("video", 0) == 0 and not DIRECTOR_PIPELINE._pipeline_lock.locked():
+        state._check_memory_admission("video", target_model)
+
+
 @router.post("/director/scene")
 async def generate_director_scene(
     req: SceneDirectorRequest,
@@ -233,6 +247,7 @@ async def generate_director_scene(
     """
     is_async = req.async_mode or (async_mode is True)
     if is_async:
+        _precheck_async_director_admission(req.video_model)
         timestamp = int(time.time())
         shot_id = f"task_scene_{timestamp}_{uuid.uuid4().hex[:8]}"
         cinema = req.cinematography or CinematographyConfig()
@@ -258,6 +273,9 @@ async def generate_director_scene(
     try:
         resp = await DIRECTOR_PIPELINE.execute_scene(req)
         return resp
+    except (state.EngineBusyError, state.MemoryAdmissionError) as be:
+        logger.warning(f"Scene Director deferred: {be}")
+        raise HTTPException(status_code=503, detail=str(be), headers={"Retry-After": "30"})
     except ValueError as ve:
         logger.error(f"Scene Director validation error: {ve}")
         raise HTTPException(status_code=422, detail=str(ve))
@@ -281,6 +299,20 @@ async def list_director_tasks() -> List[SceneDirectorResponse]:
     return list(DIRECTOR_TASKS.values())
 
 
+@router.post("/director/tasks/{task_id}/cancel")
+async def cancel_director_task(task_id: str):
+    """Cooperatively cancels a queued or running Scene Director task."""
+    task = DIRECTOR_TASKS.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail=f"Director task '{task_id}' not found")
+    if task.status in ("completed", "failed", "cancelled"):
+        return JSONResponse(content={"task_id": task_id, "status": task.status, "message": "Task already finished."})
+    DIRECTOR_PIPELINE.request_cancel(task_id)
+    task.status = "cancelled"
+    task.stage = "cancelled"
+    return JSONResponse(content={"task_id": task_id, "status": "cancelled", "message": "Cancellation requested (queued jobs stop immediately; active jobs stop at next stage boundary)."})
+
+
 # ---------------------------------------------------------------------------
 # Continuous Multi-Shot Video Chaining Endpoints (10–20+ Seconds)
 # ---------------------------------------------------------------------------
@@ -293,6 +325,7 @@ async def generate_chained_sequence(
     """Executes a multi-shot continuous video sequence (10–20+ seconds) via AI Director chaining."""
     is_async = req.async_mode or (async_mode is True)
     if is_async:
+        _precheck_async_director_admission(req.model)
         timestamp = int(time.time())
         chain_id = f"task_chain_{timestamp}_{uuid.uuid4().hex[:8]}"
         init_resp = ChainedDirectorResponse(
@@ -312,6 +345,9 @@ async def generate_chained_sequence(
     try:
         resp = await DIRECTOR_PIPELINE.execute_chained_sequence(req)
         return resp
+    except (state.EngineBusyError, state.MemoryAdmissionError) as be:
+        logger.warning(f"Chained Director deferred: {be}")
+        raise HTTPException(status_code=503, detail=str(be), headers={"Retry-After": "30"})
     except ValueError as ve:
         logger.error(f"Chained sequence validation error: {ve}")
         raise HTTPException(status_code=422, detail=str(ve))
@@ -327,6 +363,19 @@ async def get_chained_task(task_id: str) -> ChainedDirectorResponse:
     if not task:
         raise HTTPException(status_code=404, detail=f"Chained sequence task '{task_id}' not found")
     return task
+
+
+@router.post("/director/chain/{task_id}/cancel")
+async def cancel_chained_task(task_id: str):
+    """Cooperatively cancels a queued or running chained Director sequence."""
+    task = CHAINED_TASKS.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail=f"Chained sequence task '{task_id}' not found")
+    if task.status in ("completed", "failed", "cancelled"):
+        return JSONResponse(content={"task_id": task_id, "status": task.status, "message": "Task already finished."})
+    DIRECTOR_PIPELINE.request_cancel(task_id)
+    task.status = "cancelled"
+    return JSONResponse(content={"task_id": task_id, "status": "cancelled", "message": "Cancellation requested (stops before next shot)."})
 
 
 @router.post("/director/preview_transition", response_model=TransitionPreviewResponse)

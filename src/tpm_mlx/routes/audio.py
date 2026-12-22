@@ -114,6 +114,8 @@ async def _ensure_vlm_engine_for_audio(target_model: str):
     state.loading_task = load_task
     try:
         await asyncio.shield(load_task)
+    except (state.EngineBusyError, state.MemoryAdmissionError):
+        raise
     except Exception as load_err:
         raise HTTPException(status_code=500, detail=f"Failed to load multimodal model '{target_model}': {load_err}")
     return state.engine

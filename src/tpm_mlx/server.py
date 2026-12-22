@@ -309,9 +309,27 @@ def create_app() -> FastAPI:
     app_instance = FastAPI(
         title="TPM-MLX Server",
         description="Optimized Apple Silicon Inference Engine API Server",
-        version="0.5.0",
+        version="0.7.0",
         lifespan=lifespan,
     )
+
+    from fastapi.responses import JSONResponse
+
+    @app_instance.exception_handler(state.EngineBusyError)
+    async def _engine_busy_handler(request, exc: state.EngineBusyError):
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc)},
+            headers={"Retry-After": "30"},
+        )
+
+    @app_instance.exception_handler(state.MemoryAdmissionError)
+    async def _memory_admission_handler(request, exc: state.MemoryAdmissionError):
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc)},
+            headers={"Retry-After": "30"},
+        )
 
     # Mount static assets, generated image outputs, 3D models, videos, and audio
     app_instance.mount("/static", StaticFiles(directory=str(state.static_dir)), name="static")
