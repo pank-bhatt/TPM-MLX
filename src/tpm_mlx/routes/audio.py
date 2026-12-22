@@ -30,6 +30,7 @@ from tpm_mlx.audio_engine import (
 )
 from tpm_mlx.schemas.audio import (
     LoadAudioModelRequest,
+    SfxRequest,
     SpeechRequest,
     TranscriptionResponse,
     TranscriptionSegment,
@@ -329,6 +330,58 @@ async def create_speech(req: SpeechRequest):
     except Exception as enc_err:
         logger.error(f"Audio encoding failed ({fmt}): {enc_err}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to encode audio as '{fmt}': {enc_err}")
+
+    return StreamingResponse(
+        io.BytesIO(audio_bytes),
+        media_type=mime,
+        headers={
+            "X-Inference-Ms": str(inference_ms),
+            "X-Sample-Rate": str(sr),
+        },
+    )
+
+
+@router.post("/sfx")
+async def create_sfx(req: SfxRequest):
+    """Generates standalone SFX or ambient audio via Stable Audio 3 Small (mlx-audio)."""
+    fmt = (req.response_format or "wav").strip().lower()
+    if fmt not in ("wav", "mp3", "flac", "opus"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported response_format '{req.response_format}'. Supported: wav, mp3, flac, opus.",
+        )
+
+    from tpm_mlx.audio_engine import MLXSFXEngine
+
+    loop = asyncio.get_running_loop()
+
+    def _run_sfx():
+        eng = MLXSFXEngine(model_id=req.model or MLXSFXEngine.DEFAULT_MODEL)
+        try:
+            with state.active_inference("audio_tts"):
+                return eng.generate(
+                    prompt=req.prompt,
+                    duration=req.duration,
+                    steps=req.steps,
+                    seed=req.seed,
+                    cfg_scale=req.cfg_scale,
+                )
+        finally:
+            eng.unload()
+
+    try:
+        pcm, sr, inference_ms = await loop.run_in_executor(state.mlx_executor, _run_sfx)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"SFX generation failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"SFX generation failed: {e}")
+
+    try:
+        audio_bytes, mime = await asyncio.to_thread(encode_audio_bytes, pcm, sr, fmt)
+    except Exception as enc_err:
+        logger.error(f"SFX encoding failed ({fmt}): {enc_err}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to encode SFX as '{fmt}': {enc_err}")
 
     return StreamingResponse(
         io.BytesIO(audio_bytes),
