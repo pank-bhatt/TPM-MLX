@@ -23,6 +23,13 @@ All hardware performance benchmarks, evaluation harnesses, telemetry artifacts, 
   - **Qwen-Image 2.1 Base** (`4-bit Affine`, 40 steps)
 - **[`image/images/`](image/images/):** All 27 benchmark output PNGs.
 
+### 3. [🎬 Video Generation Benchmarks (`benchmarks/video/`)](video/README.md)
+- **[`video/README.md`](video/README.md):** Side-by-side Apple Silicon MLX video generation benchmarks (speed, peak Metal, OS RSS, swap count, and downloadable MP4 + inline GIF showcases) across **4 native MLX video models**:
+  - **LTX-2.5 Distilled Q4** (`384p` 2s/3s, `720p` 3s/5s/7s/10s via causal `extend()`, and untiled `1080p` 3s — all with **native synchronized AAC audio**)
+  - **LTX-2.3 Distilled Q4** (`384p` and `720p` 3s with native audio)
+  - **Wan2.2-14B Dual-Model MoE** (`preset="fast"` LightX2V 4-step + 3-part −46.5% peak RAM optimization breakdown)
+  - **Wan2.2-TI2V-5B Q8** (`384p` and `720p` low-RAM comparison)
+
 ---
 
 ## 🧪 Running Unit & Architecture Tests

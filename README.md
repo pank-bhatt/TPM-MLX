@@ -8,7 +8,7 @@
 - **Pre-Allocated Static Key-Value (KV) Caching** (`PreAllocatedKVCache`) to eliminate GPU memory fragmentation.
 - **Live Streaming Reasoning Tag Normalizer** (`<think>` and `<|channel>thought`).
 - **Native Flow-Matching 2D Diffusion Engine** (**FLUX.2 Klein**, **Z-Image Turbo**, **Qwen-Image 2.1**, **Bonsai 4B**).
-- **Low-Memory Video Generation & AI Video Director v2** (**Wan2.2-14B Dual-Model MoE** with dynamic 4-step LightX2V LoRAs, **Wan2.1/Phantom**, **FastFrames-S**, **LTX-2** wrapper, multi-shot chaining & `ffmpeg xfade` transitions).
+- **Low-Memory Video Generation & AI Video Director v2** (**LTX-2.5 / LTX-2.3 Distilled Q4** up to **1080p** & **10s** causal continuation with **native synchronized audio**, **Wan2.2-14B Dual-Model MoE** with dynamic 4-step LightX2V LoRAs, **Wan2.1/Phantom**, **FastFrames-S**, multi-shot chaining & `ffmpeg xfade` transitions).
 - **Native Audio Subsystem (STT / TTS / Multimodal Audio)** (**Whisper**, **Chatterbox**, **Kokoro**, and multimodal audio chat via `mlx-audio` / `mlx-vlm`).
 - **Native 3D Mesh & Texture Synthesis Subsystem** (**Hunyuan3D 2.1** with Fast UV Bake & Multi-View PBR Paint).
 - **Daemon Process Naming & Safe Dynamic Memory Lifecycle** (`tpm ps`, `GET /v1/status`, idle eviction watchdog, and explicit `POST /v1/unload`).
@@ -62,20 +62,24 @@
 * **Explicit Memory Ejection API & UI:** Instantly reclaim memory via `POST /v1/unload` or the **🧹 Free RAM** button in the Web Playground.
 * **Standby Zero-VRAM Mode (`--standby`):** Start the server with 0 MB active GPU memory; models load lazily on the first incoming request.
 
-### 9. 🎬 Native Video Generation & AI Video Director v2 (`Wan2.2-14B`)
-* **Dual-Model MoE Pipeline:** Sequential execution of `high_noise` and `low_noise` 14B experts with explicit Metal memory barriers, native `bf16` UMT5-XXL text encoding (`~11.96 GB`), chunked LoRA merging, and `256px / 24f` tiled VAE decoding (**`31.73 GB` peak RAM** vs `59.32 GB` unoptimized).
-* **Fast 4-Step Preset (`preset="fast"`):** Auto-attaches LightX2V rank-64 4-step LoRAs (`CFG=1.0`, `shift=5.0`, `~5m 10s` per 52-frame `640×368` clip on Apple Silicon). Set `TPM_LIGHTX2V_LORA_DIR`, `TPM_EXTRA_MODELS_DIRS`, or download `lightx2v/Wan2.2-Distill-Loras` to the Hugging Face cache.
-* **AI Video Director v2:** Style-first prompt ordering, selective `characters` cast-sheet injection, `dramatic_split` / `volumetric_rim` lighting presets, multi-shot chaining (`POST /v1/video/director/chain`), `ffmpeg xfade` transition previews (`POST /v1/video/director/preview_transition`), and per-shot `anchor_image_url` support.
+### 9. 🎬 Native Video Generation & AI Video Director v2 (`LTX-2.5` & `Wan2.2-14B`)
+* **LTX-2.5 / LTX-2.3 Native MLX Engine (`ltx-pipelines-mlx`):** Runs 22B distilled two-stage synthesis with block streaming (`low_ram=True`) and **native synchronized AAC audio** — **`1m 41s` / `10.55 GB`** (`384p 2s`), **`9m 43s` / `29.13 GB`** (`720p 5s`), **`14m 34s` / `15.11 GB`** (untiled **`1080p 3s`**), and seamless **`10s @ 720p`** via causal latent continuation (`LTX2Pipeline.extend()`, `29.48 GB` peak, `0` swaps).
+* **Wan2.2-14B Dual-Model MoE Pipeline:** Sequential execution of `high_noise` and `low_noise` 14B experts with explicit Metal memory barriers, native `bf16` UMT5-XXL text encoding (`~11.96 GB`), chunked LoRA merging, and `256px / 24f` tiled VAE decoding (**`31.73 GB` peak RAM** vs `59.32 GB` unoptimized), plus `preset="fast"` LightX2V 4-step rank-64 LoRAs.
+* **AI Video Director v2:** Style-first prompt ordering, selective `characters` cast-sheet injection, `skip_anchor` direct T2V & `native_audio` support for LTX-2.5, optional before/after audio orchestration (TTS + Stable Audio 3 SFX), multi-shot chaining (`POST /v1/video/director/chain`), cooperative cancellation, and `ffmpeg xfade` transition previews.
 
-**Origami Phoenix** (`5m 09s`, `31.72 GB` peak RAM) — [Download MP4](benchmarks/video/origami_phoenix.mp4)
+**LTX-2.5 — Alpine Train `1080p` (`1920×1024`, `3s @ 24fps`, Native Audio, `14m 34s`, `15.11 GB` peak Metal)** — [Download MP4](benchmarks/video/ltx25_alpine_1080p_3s.mp4)
+
+![LTX-2.5 Alpine Train 1080p](benchmarks/video/ltx25_alpine_1080p_3s.gif)
+
+**LTX-2.5 — Alpine Train `720p 10s` (`1280×704`, `10s @ 24fps`, Causal `extend()` + Native Audio, `29.48 GB` peak Metal)** — [Download MP4](benchmarks/video/ltx25_alpine_720p_10s.mp4)
+
+![LTX-2.5 Alpine Train 720p 10s](benchmarks/video/ltx25_alpine_720p_10s.gif)
+
+**Wan2.2-14B — Origami Phoenix (`640×368`, `3.25s @ 16fps`, `5m 09s`, `31.72 GB` peak Metal)** — [Download MP4](benchmarks/video/origami_phoenix.mp4)
 
 ![Origami Phoenix](benchmarks/video/origami_phoenix.gif)
 
-**Alpine Train** (`5m 14s`, `31.73 GB` peak RAM) — [Download MP4](benchmarks/video/alpine_train.mp4)
-
-![Alpine Train](benchmarks/video/alpine_train.gif)
-
-> See full prompts, settings, and memory optimization breakdown in **[`benchmarks/video/README.md`](benchmarks/video/README.md)**.
+> See all **4 video models** (`LTX-2.5`, `LTX-2.3`, `Wan2.2-14B`, `Wan2.2-TI2V-5B`), full prompts, duration/1080p benchmarks, and memory breakdowns in **[`benchmarks/video/README.md`](benchmarks/video/README.md)**.
 
 ### 10. 🎙️ Native Audio Subsystem (STT / TTS / Multimodal Audio)
 * **OpenAI-Compatible Endpoints:** `POST /v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech` (`wav`/`mp3`/`pcm`/`flac`/`opus`), plus `/v1/audio/models/load` and `/unload`.
@@ -113,6 +117,7 @@
 > Browse all benchmark reports in **[`benchmarks/`](benchmarks/README.md)**:
 > - **[Text & LLM Speculative Decoding Benchmarks (`benchmarks/text/`)](benchmarks/text/README.md)**
 > - **[Image Generation & Editing Benchmarks (`benchmarks/image/`)](benchmarks/image/README.md)**
+> - **[Video Generation Benchmarks — LTX-2.5, LTX-2.3, Wan2.2-14B, Wan2.2-5B (`benchmarks/video/`)](benchmarks/video/README.md)**
 
 ---
 
@@ -130,13 +135,15 @@ cd TPM-MLX
 uv pip install -e .
 
 # Optional extras:
-uv pip install -e ".[audio]"   # STT/TTS (mlx-audio, soundfile, scipy)
-uv pip install -e ".[video]"   # Video generation (mlx-video, imageio, ftfy)
-uv pip install -e ".[3d]"      # Hunyuan3D 2.1 mesh & texture synthesis
+uv pip install -e ".[audio]"      # STT/TTS (mlx-audio, soundfile, scipy)
+uv pip install -e ".[video]"      # Video generation (mlx-video, imageio, ftfy)
+uv pip install -e ".[video-ltx]"  # Native LTX-2.5 / LTX-2.3 video + audio (ltx-2-mlx)
+uv pip install -e ".[3d]"         # Hunyuan3D 2.1 mesh & texture synthesis
 ```
 
 ### Optional Environment Variables
-* `TPM_EXTRA_MODELS_DIRS` — colon-separated extra local directories to scan for models (e.g. an external SSD).
+* `TPM_EXTRA_MODELS_DIRS` — colon-separated extra local directories to scan for models (e.g. an external SSD holding `ltx-2.5-mlx-q4` or `Wan2.2-Distill-Loras`).
+* `TPM_LTX_MODEL_DIR` — explicit local directory override for LTX-2.5 / LTX-2.3 weight packs.
 * `TPM_LIGHTX2V_LORA_DIR` — directory containing the LightX2V 4-step rank-64 LoRA pair for `preset="fast"` (also auto-detected under `TPM_EXTRA_MODELS_DIRS` or the HF cache).
 * `TPM_MLX_METAL_CACHE_LIMIT_GB` — Metal allocator cache limit (default `4.0` GB).
 

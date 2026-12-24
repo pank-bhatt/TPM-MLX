@@ -10,7 +10,7 @@ class VideoGenerationRequest(BaseModel):
 
     model: Optional[str] = Field(
         default="PocketAiHub/Wan2.2-T2V-A14B-MLX",
-        description="Target video model identifier ('PocketAiHub/Wan2.2-T2V-A14B-MLX', 'Lightricks/LTX-2', 'apple/FastFrames-S')",
+        description="Target video model identifier ('dgrauet/ltx-2.5-mlx-q4', 'PocketAiHub/Wan2.2-T2V-A14B-MLX', 'Lightricks/LTX-2', 'apple/FastFrames-S')",
     )
     prompt: str = Field(
         ...,
@@ -41,8 +41,8 @@ class VideoGenerationRequest(BaseModel):
     num_frames: int = Field(
         default=81,
         ge=5,
-        le=320,
-        description="Total output video frames (81 = ~5s, 160 = ~10s at 16 fps)",
+        le=481,
+        description="Total output video frames (81 = ~5s @ 16fps; 73 = 3s, 121 = 5s, 241 = 10s @ 24fps for LTX-2.5)",
     )
     fps: int = Field(
         default=16,
@@ -60,7 +60,7 @@ class VideoGenerationRequest(BaseModel):
     )
     resolution: Optional[str] = Field(
         default=None,
-        description="Optional resolution preset: 'preview' (640x368), '480p' (832x480), '720p' (1280x720), 'portrait' (480x832), 'square' (512x512)",
+        description="Optional resolution preset: 'preview' (640x368), '480p' (832x480), '720p' (1280x720), '1080p' (1920x1024), 'portrait' (480x832), 'square' (512x512)",
     )
     steps: Optional[int] = Field(
         default=None,
@@ -104,11 +104,33 @@ class VideoGenerationRequest(BaseModel):
     )
     pipeline_mode: str = Field(
         default="distilled",
-        description="LTX-2 pipeline mode: 'distilled' (fast 8-step) or 'dev'",
+        description="LTX-2 / LTX-2.5 pipeline mode: 'distilled' (fast 8+3 two-stage), 'two_stage' / 'dev', or 'two_stages_hq'",
     )
     spatial_upscaler: Optional[str] = Field(
         default=None,
         description="Optional spatial upscaler weights path for LTX-2 two-stage upsampling",
+    )
+    low_ram: bool = Field(
+        default=True,
+        description="Stream transformer blocks from disk for LTX-2.3/2.5 (~13.7 GB at 384p, ~25.5 GB at 720p)",
+    )
+    tile_frames: int = Field(
+        default=1,
+        ge=1,
+        le=8,
+        description="Temporal modality tiling count for LTX-2.3/2.5 (auto-enabled at >=161 frames)",
+    )
+    tile_spatial: int = Field(
+        default=1,
+        ge=1,
+        le=4,
+        description="Spatial modality tiling count for LTX-2.3/2.5 (auto-enabled at >=1080p)",
+    )
+    tile_overlap: int = Field(
+        default=4,
+        ge=0,
+        le=16,
+        description="Modality tile overlap in latent tokens when tiling is enabled",
     )
     response_format: str = Field(
         default="url",
@@ -282,7 +304,7 @@ class SceneDirectorRequest(BaseModel):
         default="mlx-community/Phantom-Wan-1.3B",
         description="Video model for Stage 2 animation ('mlx-community/Phantom-Wan-1.3B', 'wan-ai/Wan2.1-T2V-1.3B-4bit', 'apple/FastFrames-S')",
     )
-    num_frames: int = Field(default=81, ge=5, le=320, description="Total video frames (81 = ~5s at 16 fps)")
+    num_frames: int = Field(default=81, ge=5, le=481, description="Total video frames (81 = ~5s at 16 fps; 73/121/241 at 24 fps for LTX-2.5)")
     fps: int = Field(default=16, ge=8, le=30, description="Playback fps (default: 16)")
     height: int = Field(default=480, description="Video height (default: 480)")
     width: int = Field(default=832, description="Video width (default: 832)")
@@ -296,6 +318,14 @@ class SceneDirectorRequest(BaseModel):
     anchor_image_url: Optional[str] = Field(
         default=None,
         description="Optional existing image URL to bypass Stage 1 and animate directly",
+    )
+    skip_anchor: bool = Field(
+        default=False,
+        description="Skip Stage 1 anchor image synthesis and run direct Text-to-Video in Stage 2 (recommended for LTX-2.5 T2V)",
+    )
+    native_audio: bool = Field(
+        default=True,
+        description="Enable native synchronized audio generation when using LTX-2 / LTX-2.5",
     )
     audio_config: Optional[AudioTrackConfig] = Field(
         default=None,

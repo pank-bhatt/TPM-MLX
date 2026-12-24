@@ -214,7 +214,9 @@ def estimate_required_memory_gb(modality: str, model_id: Optional[str] = None) -
         if "wan2.2" in lower or "wan22" in lower or "a14b" in lower:
             return 28.0
         if "ltx" in lower:
-            return 32.0
+            if any(tag in lower for tag in ("2.5", "2.3", "q4", "distilled")):
+                return 18.0
+            return 28.0
         return 10.0
     if modality == "3d":
         return 16.0

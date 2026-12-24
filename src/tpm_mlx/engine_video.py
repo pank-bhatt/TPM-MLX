@@ -47,6 +47,7 @@ FASTFRAMES_REPO = "mlx-community/FastFrames-S-bf16-mlx"
 PHANTOM_REPO = "mlx-community/Phantom-Wan-1.3B"
 WAN22_REPO = "PocketAiHub/Wan2.2-T2V-A14B-MLX"
 LTX2_REPO = "Lightricks/LTX-2"
+LTX25_REPO = "dgrauet/ltx-2.5-mlx-q4"
 
 # LightX2V 4-step rank-64 LoRA pair (dynamic bf16 merge).
 # Override via TPM_LIGHTX2V_LORA_DIR, TPM_EXTRA_MODELS_DIRS, or Hugging Face cache.
@@ -103,8 +104,10 @@ RESOLUTION_PRESETS: Dict[str, Tuple[int, int]] = {
     "480p": (832, 480),
     "wide": (832, 480),
     "720p": (1280, 720),
+    "1080p": (1920, 1024),
     "portrait": (480, 832),
     "portrait_720p": (720, 1280),
+    "portrait_1080p": (1024, 1920),
     "square": (512, 512),
 }
 
@@ -344,7 +347,7 @@ class MLXVideoEngine:
                 width=width,
                 height=height,
                 num_frames=req.num_frames,
-                steps=total_steps,
+                steps=req.steps if req.steps is not None else total_steps,
                 cfg_scale=float(req.guidance_scale) if req.guidance_scale is not None else 3.0,
                 fps=req.fps,
                 seed=req.seed,
@@ -355,6 +358,10 @@ class MLXVideoEngine:
                 lora_path=lora_path,
                 lora_strength=lora_strength,
                 spatial_upscaler=getattr(req, "spatial_upscaler", None),
+                low_ram=bool(getattr(req, "low_ram", True)),
+                tile_frames=int(getattr(req, "tile_frames", 1) or 1),
+                tile_spatial=int(getattr(req, "tile_spatial", 1) or 1),
+                tile_overlap=int(getattr(req, "tile_overlap", 4) or 4),
             )
             total_out_frames = int(meta.get("num_frames", req.num_frames))
             out_width = int(meta.get("width", width))

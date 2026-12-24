@@ -269,7 +269,8 @@ def test_chained_director_sequence_and_api():
 
     # Test API endpoint (patch route-level DIRECTOR_PIPELINE singleton)
     client = TestClient(app)
-    with patch("tpm_mlx.routes.video.DIRECTOR_PIPELINE.execute_chained_sequence", new=AsyncMock(return_value=res)):
+    with patch("tpm_mlx.routes.video.DIRECTOR_PIPELINE.execute_chained_sequence", new=AsyncMock(return_value=res)), \
+         patch("tpm_mlx.state._check_memory_admission"):
         async_post = client.post(
             "/v1/video/director/chain?async=true",
             json={

@@ -637,7 +637,10 @@ class SceneDirectorPipeline:
             resp.stage = "cancelled"
             return resp
         anchor_image_path = None
-        if req.anchor_image_url:
+        if getattr(req, "skip_anchor", False) and not req.anchor_image_url:
+            logger.info("skip_anchor=True: Bypassing Stage 1 anchor keyframing for direct T2V synthesis.")
+            resp.progress = 0.4
+        elif req.anchor_image_url:
             logger.info(f"Using user-supplied anchor image: {req.anchor_image_url}")
             anchor_image_path = req.anchor_image_url
             resp.anchor_image_url = req.anchor_image_url
@@ -689,23 +692,31 @@ class SceneDirectorPipeline:
 
         vid_engine = await state.get_or_load_video_engine(req.video_model)
 
+        from tpm_mlx.engine_video import is_ltx2_model
+
+        is_ltx = is_ltx2_model(req.video_model)
+        ltx_native_audio = bool(is_ltx and getattr(req, "native_audio", True))
+
         def _run_video():
             with state.active_inference("video"):
                 vid_req = VideoGenerationRequest(
                     model=req.video_model,
                     prompt=treatment.motion_prompt,
-                    image_url=str(anchor_image_path),
+                    image_url=str(anchor_image_path) if anchor_image_path else None,
                     num_frames=target_num_frames,
                     fps=req.fps,
                     width=req.width,
                     height=req.height,
-                    steps=req.steps or 25,
+                    steps=None if (is_ltx and req.steps == 25) else (req.steps or 25),
                     seed=req.seed,
+                    audio=ltx_native_audio,
                 )
                 vid_res = vid_engine.generate(vid_req, task_id=shot_id)
                 return vid_res
 
         vid_response = await loop.run_in_executor(state.mlx_executor, _run_video)
+        if ltx_native_audio:
+            resp.has_audio = True
 
         # Stage 3: Completion & Telemetry
         elapsed = time.perf_counter() - t_start

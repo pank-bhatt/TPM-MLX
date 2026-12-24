@@ -43,6 +43,10 @@ video = [
     "imageio-ffmpeg>=0.8.0",
     "ftfy>=6.3.0",
 ]
+video-ltx = [
+    "ltx-core-mlx @ git+https://github.com/dgrauet/ltx-2-mlx.git#subdirectory=packages/ltx-core-mlx",
+    "ltx-pipelines-mlx @ git+https://github.com/dgrauet/ltx-2-mlx.git#subdirectory=packages/ltx-pipelines-mlx",
+]
 
 [project.scripts]
 tpm = "tpm_mlx.cli:main"

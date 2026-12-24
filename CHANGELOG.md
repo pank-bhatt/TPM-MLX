@@ -4,6 +4,17 @@ All notable changes to **TPM-MLX** are documented in this file.
 
 ---
 
+## [Unreleased] - 2026-12-24
+
+### 🎬 Native LTX-2.5 / LTX-2.3 Video + Synchronized Audio Engine
+- **In-Process `ltx-pipelines-mlx` Integration (`ltx2_pipeline.py`, `engine_video.py`, `pyproject.toml`):** Added `[video-ltx]` extra (`ltx-core-mlx`, `ltx-pipelines-mlx` v0.19.0) running natively under `mlx 0.32.4` with automatic local pack discovery (`TPM_LTX_MODEL_DIR`, `TPM_EXTRA_MODELS_DIRS`), block streaming (`low_ram=True`), and `1080p` (`1920×1024`) / `portrait_1080p` presets.
+- **Untiled `1080p` Diffusion + Auto-Tiled VAE Decode:** Kept modality attention tiling (`tile_spatial`, `tile_frames`) strictly opt-in to eliminate quadrant duplication and temporal splits — `1920×1024` 3s @ 24fps with native audio runs in `14m 34s` at `15.11 GB` peak Metal (`0` swaps).
+- **Causal Latent Continuation (`LTX2Pipeline.extend()`):** Wraps `ExtendDistilledPipeline` (25-frame / `1.04s` causal video+audio latent carry) and auto-chains `>121`-frame requests into seamless `7s` and `10s` `720p` clips (`29.48 GB` peak Metal, `0` swaps).
+- **AI Video Director LTX-2.5 Support (`director_video.py`, `schemas/video.py`):** Added `skip_anchor` (direct T2V) and `native_audio` flags, bumped `num_frames` max to `481` (`20s @ 24fps`), and tuned RAM admission estimates (`18.0 GB` for LTX-2.3/2.5 Q4).
+- **Multi-Model Video Benchmark Showcase (`benchmarks/video/README.md`, `README.md`, `benchmarks/test_ltx25.py`):** Added side-by-side benchmarks and MP4/GIF examples across `LTX-2.5`, `LTX-2.3`, `Wan2.2-14B`, and `Wan2.2-TI2V-5B`, plus unit tests (`66 passed, 1 skipped`).
+
+---
+
 ## [0.7.0] - 2026-12-21
 
 ### 🎬 Native Video Engine, Wan2.2-14B Dual-Model MoE & AI Video Director v2
