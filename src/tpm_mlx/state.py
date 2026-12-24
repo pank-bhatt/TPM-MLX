@@ -270,8 +270,17 @@ def is_image_repo(repo_id: Optional[str]) -> bool:
     )
 
 
-def _check_memory_admission(modality: str, model_id: Optional[str]) -> None:
-    """Fails fast with MemoryAdmissionError if loading would risk a Jetsam kill storm."""
+def _check_memory_admission(
+    modality: str,
+    model_id: Optional[str],
+    credit_idle_active: bool = False,
+) -> None:
+    """Fails fast with MemoryAdmissionError if loading would risk a Jetsam kill storm.
+
+    When `credit_idle_active=True` (used by async pre-checks before Mutual Unload runs),
+    active Metal memory currently held by idle evictable engines on this daemon is
+    credited toward available RAM.
+    """
     if os.environ.get("TPM_DISABLE_MEMORY_ADMISSION", "").strip() in ("1", "true", "yes"):
         return
     headroom_gb = float(os.environ.get("TPM_MIN_HEADROOM_GB", "8.0"))
@@ -280,14 +289,17 @@ def _check_memory_admission(modality: str, model_id: Optional[str]) -> None:
     avail_gb = get_available_memory_gb()
     if avail_gb is None:
         return
+    active_gb = get_active_memory_gb()
+    effective_avail_gb = avail_gb + active_gb if credit_idle_active else avail_gb
     required_gb = estimate_required_memory_gb(modality, model_id)
-    if avail_gb < required_gb + headroom_gb:
+    if effective_avail_gb < required_gb + headroom_gb:
         logger.warning(
             f"Memory admission rejected '{model_id}' ({modality}): "
-            f"available={avail_gb:.1f} GB < required={required_gb:.1f} GB + headroom={headroom_gb:.1f} GB "
-            f"(Active={get_active_memory_gb():.2f} GB, RSS={get_process_rss_gb():.2f} GB)."
+            f"available={effective_avail_gb:.1f} GB (raw={avail_gb:.1f} GB) < "
+            f"required={required_gb:.1f} GB + headroom={headroom_gb:.1f} GB "
+            f"(Active={active_gb:.2f} GB, RSS={get_process_rss_gb():.2f} GB)."
         )
-        raise MemoryAdmissionError(model_id or modality, required_gb, avail_gb, headroom_gb)
+        raise MemoryAdmissionError(model_id or modality, required_gb, effective_avail_gb, headroom_gb)
 
 
 def _ensure_other_engines_evictable_and_unload(keep: str, target_model: Optional[str] = None) -> None:

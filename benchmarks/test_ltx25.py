@@ -153,6 +153,7 @@ def test_engine_video_dispatches_ltx25_with_low_ram_and_audio(tmp_path):
         )
         res = eng.generate(req, output_dir=tmp_path, task_id="test_ltx25_01")
 
+    assert res.model == "dgrauet/ltx-2.5-mlx-q4"
     assert res.tpm_metrics.resolution == "1280x704"
     assert res.tpm_metrics.total_frames == 73
     assert called["init"]["low_memory"] is True
@@ -200,6 +201,7 @@ def test_director_skip_anchor_and_ltx25_native_audio():
         resp = asyncio.run(director.execute_scene(req, task_id="shot_ltx25"))
 
     assert resp.status == "completed"
+    assert resp.model == "dgrauet/ltx-2.5-mlx-q4"
     assert resp.has_audio is True
     assert resp.anchor_image_url is None
     assert captured_vid_req["req"].image_url is None

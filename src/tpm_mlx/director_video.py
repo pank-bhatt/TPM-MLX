@@ -599,6 +599,7 @@ class SceneDirectorPipeline:
         resp = SceneDirectorResponse(
             created=int(time.time()),
             task_id=shot_id,
+            model=req.video_model,
             status="processing",
             stage="anchor_generation",
             director_treatment=treatment,

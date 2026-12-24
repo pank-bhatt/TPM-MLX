@@ -315,6 +315,7 @@ class MLXVideoEngine:
                 self.tasks[task_id] = VideoTaskStatus(
                     task_id=task_id,
                     status="processing",
+                    model=target_model,
                     progress=0.0,
                     current_frame=0,
                     total_frames=total_steps,
@@ -480,6 +481,7 @@ class MLXVideoEngine:
 
         res = VideoGenerationResponse(
             created=int(time.time()),
+            model=target_model,
             data=[item],
             tpm_metrics=metrics,
         )

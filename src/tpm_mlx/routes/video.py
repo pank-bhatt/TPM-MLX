@@ -148,6 +148,7 @@ async def generate_video(
         task_status = VideoTaskStatus(
             task_id=task_id,
             status="processing",
+            model=req.model,
             progress=0.0,
             current_frame=0,
             total_frames=tot_steps,
@@ -230,9 +231,10 @@ def _precheck_async_director_admission(target_model: Optional[str]) -> None:
         cnt = state.busy_counts.get(mod, 0)
         if cnt > 0:
             raise state.EngineBusyError(modality=mod, busy_count=cnt, requested_modality="video")
-    # If another video job is already running/queued, allow FIFO queueing behind _pipeline_lock
+    # If another video job is already running/queued, allow FIFO queueing behind _pipeline_lock.
+    # Credit idle local Metal memory that Mutual Unload will evict before loading the video model.
     if state.busy_counts.get("video", 0) == 0 and not DIRECTOR_PIPELINE._pipeline_lock.locked():
-        state._check_memory_admission("video", target_model)
+        state._check_memory_admission("video", target_model, credit_idle_active=True)
 
 
 @router.post("/director/scene")
@@ -256,6 +258,7 @@ async def generate_director_scene(
         init_resp = SceneDirectorResponse(
             created=timestamp,
             task_id=shot_id,
+            model=req.video_model,
             status="processing",
             stage="director_analysis",
             director_treatment=treatment,

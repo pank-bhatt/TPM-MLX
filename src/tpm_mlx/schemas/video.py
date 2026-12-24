@@ -163,6 +163,7 @@ class VideoGenerationResponse(BaseModel):
     """Response payload for POST /v1/video/generations."""
 
     created: int
+    model: Optional[str] = None
     data: List[VideoItem]
     tpm_metrics: VideoMetrics
 
@@ -172,6 +173,7 @@ class VideoTaskStatus(BaseModel):
 
     task_id: str
     status: str = Field(..., description="Job status: 'pending', 'processing', 'completed', 'failed'")
+    model: Optional[str] = None
     progress: float = Field(default=0.0, description="Generation progress fraction (0.0 to 1.0)")
     current_frame: int = Field(default=0, description="Current latent frame completed")
     total_frames: int = Field(default=21, description="Total latent frames to denoise")
@@ -338,6 +340,7 @@ class SceneDirectorResponse(BaseModel):
 
     created: int
     task_id: str
+    model: Optional[str] = None
     status: str = Field(..., description="'completed', 'processing', 'failed'")
     stage: str = Field(..., description="Current pipeline stage: 'director_analysis', 'anchor_generation', 'video_generation', 'completed'")
     director_treatment: DirectorTreatment
