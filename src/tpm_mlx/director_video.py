@@ -12,8 +12,12 @@ unified memory barriers to stay strictly below 8.0 GB RAM.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
+import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -37,6 +41,8 @@ from tpm_mlx.schemas.video import (
     DirectorTreatment,
     SceneDirectorRequest,
     SceneDirectorResponse,
+    StoryboardRequest,
+    StoryboardResponse,
     TransitionPreviewRequest,
     TransitionPreviewResponse,
     VideoGenerationRequest,
@@ -441,6 +447,50 @@ CINEMA_LIGHTING = {
     "volumetric_rim": "intense backlit volumetric rim lighting carving crisp silhouettes through smoke and energy sparks",
 }
 
+CINEMA_ANGLES = {
+    "eye_level": "eye-level viewpoint",
+    "front_facing": "front-facing angle",
+    "low_angle": "low-angle upward perspective lending scale and presence",
+    "high_angle": "high-angle downward perspective",
+    "over_the_shoulder": "over-the-shoulder perspective",
+    "side_view": "side-profile viewpoint",
+    "top_down": "overhead top-down bird's-eye angle",
+    "dutch_angle": "tilted Dutch-angle composition adding kinetic unease",
+}
+
+CINEMA_SPEEDS = {
+    "slow_motion": "unfolding in poised slow motion with lingering physical detail",
+    "normal": "moving with natural real-time momentum and grounded physics",
+    "dynamic": "driven by fluid dynamic physical motion with crisp momentum",
+    "fast_paced": "propelled by brisk, energetic motion and rapid visual rhythm",
+}
+
+CINEMA_STYLES = {
+    "photorealistic": "Live-action photorealistic cinema",
+    "35mm_film": "Tactile 35mm celluloid film aesthetic with organic grain and rich color depth",
+    "ghibli_anime": "Hand-painted Studio Ghibli-inspired 2D animation with lush brushwork and luminous skies",
+    "noir_cinema": "High-contrast monochrome neo-noir cinematography with sculpted shadows",
+    "documentary": "Intimate observational documentary cinema with natural handheld realism",
+    "stop_motion": "Tactile miniature stop-motion animation with handcrafted textures and warm practical lighting",
+    "painterly": "Expressive oil-painted cinematic art with rich impasto texture and atmospheric light",
+}
+
+CINEMA_AUDIO_MOODS = {
+    "natural_ambient": "Natural environmental room tone and organic foley synchronized cleanly to every movement.",
+    "cinematic_score": "Rich ambient foley layered beneath a restrained, atmospheric orchestral film score.",
+    "intimate_quiet": "Quiet, close-miked room ambience with delicate subtle foley and soft breath of air.",
+    "dynamic_action": "Visceral, punchy sound design with kinetic impacts, air rush, and resonant low-end weight.",
+    "minimal_foley": "Sparse, crisp diegetic foley anchored strictly to visible physical interactions.",
+}
+
+
+def _resolve_optional_cinema_term(table: Dict[str, str], value: Optional[str]) -> Optional[str]:
+    """Resolves a preset key from `table` or preserves custom free-text descriptors."""
+    if not value or not str(value).strip():
+        return None
+    raw = str(value).strip()
+    return table.get(raw.lower(), raw)
+
 
 def _resolve_cinema_term(
     table: Dict[str, str],
@@ -467,10 +517,11 @@ def compose_chained_shot_prompt(
     is_continuation: bool = False,
 ) -> str:
     """Builds a style-first prompt for a chained shot with cast-sheet continuity injection."""
-    import re
-
     cam_desc = _resolve_cinema_term(CINEMA_TRAJECTORIES, shot.camera_motion, "static", "camera_motion")
     frame_desc = _resolve_cinema_term(CINEMA_FRAMINGS, shot.shot_scale, "medium_shot", "shot_scale")
+    angle_desc = _resolve_cinema_term(
+        CINEMA_ANGLES, getattr(shot, "camera_angle", None), "eye_level", "camera_angle"
+    )
     light_desc = _resolve_cinema_term(CINEMA_LIGHTING, shot.lighting, "cinematic_natural", "lighting")
 
     parts: List[str] = []
@@ -492,8 +543,13 @@ def compose_chained_shot_prompt(
         if cast_clauses:
             parts.append("Character appearance: " + "; ".join(cast_clauses))
 
-    # Place framing/camera/lighting AFTER style & subject so style tokens stay dominant
-    parts.append(f"{frame_desc}, {cam_desc}, {light_desc}")
+    # Place framing/angle/camera/lighting AFTER style & subject so style tokens stay dominant
+    angle_clause = f", {angle_desc}" if getattr(shot, "camera_angle", None) and shot.camera_angle != "eye_level" else ""
+    parts.append(f"{frame_desc}{angle_clause}, {cam_desc}, {light_desc}")
+
+    soundscape = (getattr(shot, "soundscape", None) or "").strip().rstrip(".")
+    if soundscape:
+        parts.append(soundscape)
 
     if is_continuation:
         parts.append("Maintaining exact visual continuity with the preceding shot")
@@ -501,17 +557,139 @@ def compose_chained_shot_prompt(
     return ". ".join(parts) + "."
 
 
+_SCENE_CHANGE_RE = re.compile(
+    r"\b("
+    r"backdrop|background|sky|meadows?|forest|jungle|ocean|beach|sea|space|galaxy|stars|"
+    r"mountains?|desert|underwater|snow(?:y|ing)?|rain(?:y|ing)?|storm|sunset|sunrise|"
+    r"night(?:time)?|indoor|outdoor|castle|palace|volcano|cityscape|street|village|"
+    r"wearing|dressed\s+in|transform|replace|relocate|teleport|"
+    r"put\s+.+\s+in|place\s+.+\s+in|fly(?:ing)?\s+(?:in|over|above|through)|"
+    r"soar(?:ing)?\s+(?:in|over|above|through)|in\s+a\s+|over\s+a\s+|above\s+"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_auto_choice(val: Optional[str]) -> bool:
+    return not val or str(val).strip().lower() in ("auto", "none", "default_auto")
+
+
+def _resolve_remix_mode(requested_mode: str, scene_prompt: str) -> str:
+    """Resolves remix_mode='auto' into 'edit_then_animate' for backdrop/setting changes, else 'animate'."""
+    mode = (requested_mode or "animate").strip().lower()
+    if mode != "auto":
+        return mode
+    if _SCENE_CHANGE_RE.search(scene_prompt or ""):
+        return "edit_then_animate"
+    return "animate"
+
+
+def _resolve_auto_director_model(explicit_model: Optional[str]) -> Optional[str]:
+    """Selects an explicit director model, TPM_DIRECTOR_MODEL, or standby VLM/LLM (never scans disk)."""
+    for cand in (
+        (explicit_model or "").strip(),
+        (os.environ.get("TPM_DIRECTOR_MODEL") or "").strip(),
+        (os.environ.get("TPM_STANDBY_MODEL") or "").strip(),
+    ):
+        if not cand:
+            continue
+        if (
+            state.is_image_repo(cand)
+            or state.is_video_repo(cand)
+            or state.is_3d_repo(cand)
+            or state.is_audio_repo(cand)
+        ):
+            continue
+        return cand
+    return None
+
+
+def _infer_auto_cinematography(scene_prompt: str, cinema: CinematographyConfig) -> Dict[str, str]:
+    """Infers sensible cinematic defaults for any knob set to 'auto' when falling back deterministically."""
+    lower = (scene_prompt or "").lower()
+    is_aerial = any(k in lower for k in ("fly", "flying", "soar", "soaring", "sky", "aerial", "meadow", "mountain", "landscape", "clouds"))
+    is_portrait = any(k in lower for k in ("portrait", "face", "close-up", "closeup", "eyes", "expression", "whisper", "smile"))
+    is_night = any(k in lower for k in ("night", "neon", "cyberpunk", "noir", "rain", "midnight", "alley"))
+    is_sunset = any(k in lower for k in ("sunset", "sunrise", "golden", "dusk", "dawn"))
+    is_bright_day = any(k in lower for k in ("blue sky", "daylight", "sunny", "clear sky", "meadow", "noon"))
+
+    if not _is_auto_choice(cinema.camera_motion):
+        motion = cinema.camera_motion
+    elif is_aerial:
+        motion = "tracking_shot"
+    elif is_portrait:
+        motion = "dolly_in"
+    else:
+        motion = "dolly_in"
+
+    if not _is_auto_choice(cinema.shot_scale):
+        scale = cinema.shot_scale
+    elif is_aerial:
+        scale = "wide_shot"
+    elif is_portrait:
+        scale = "close_up"
+    else:
+        scale = "wide_shot"
+
+    if not _is_auto_choice(cinema.camera_angle):
+        angle = cinema.camera_angle
+    elif is_aerial:
+        angle = "low_angle"
+    else:
+        angle = "eye_level"
+
+    if not _is_auto_choice(cinema.lighting):
+        lighting = cinema.lighting
+    elif is_night:
+        lighting = "cyberpunk_neon" if ("neon" in lower or "cyberpunk" in lower) else "moody_noir"
+    elif is_sunset:
+        lighting = "golden_hour"
+    elif is_bright_day:
+        lighting = "cinematic_natural"
+    else:
+        lighting = "cinematic_natural"
+
+    lens = cinema.lens if not _is_auto_choice(cinema.lens) else ("24mm_wide" if is_aerial else "35mm_anamorphic")
+    return {
+        "camera_motion": motion,
+        "shot_scale": scale,
+        "camera_angle": angle,
+        "lighting": lighting,
+        "lens": lens,
+    }
+
+
 def distill_director_treatment(
     scene_prompt: str,
     cinema: CinematographyConfig,
     parent_shot_context: Optional[Dict[str, Any]] = None,
+    *,
+    target_model: Optional[str] = None,
+    duration_s: Optional[float] = None,
+    native_audio: bool = True,
+    is_i2v: bool = False,
 ) -> DirectorTreatment:
-    """Synthesizes structured Director and Cinematographer breakdown for the scene."""
-    cam_desc = CINEMA_TRAJECTORIES.get(cinema.camera_motion or "static", CINEMA_TRAJECTORIES["static"])
-    frame_desc = CINEMA_FRAMINGS.get(cinema.shot_scale or "medium_shot", CINEMA_FRAMINGS["medium_shot"])
-    lens_desc = CINEMA_LENSES.get(cinema.lens or "35mm_anamorphic", CINEMA_LENSES["35mm_anamorphic"])
-    light_desc = CINEMA_LIGHTING.get(cinema.lighting or "cinematic_natural", CINEMA_LIGHTING["cinematic_natural"])
-    speed_tag = f"pacing: {cinema.speed or 'normal'}"
+    """Synthesizes a clean, model-aware deterministic Director & Cinematographer treatment.
+
+    Unlike legacy tag templates, weaves shot scale, viewpoint angle, lens optics,
+    lighting, optional visual style, and (for LTX-2.x) soundscape directly into
+    flowing cinematic prose for both Stage 1 (still anchor) and Stage 2 (video).
+    """
+    from tpm_mlx.engine_video import is_ltx2_model
+
+    clean_scene = (scene_prompt or "").strip().rstrip(".")
+    inferred = _infer_auto_cinematography(clean_scene, cinema)
+    cam_desc = _resolve_cinema_term(CINEMA_TRAJECTORIES, inferred["camera_motion"], "dolly_in", "camera_motion")
+    frame_desc = _resolve_cinema_term(CINEMA_FRAMINGS, inferred["shot_scale"], "wide_shot", "shot_scale")
+    lens_desc = _resolve_cinema_term(CINEMA_LENSES, inferred["lens"], "35mm_anamorphic", "lens")
+    light_desc = _resolve_cinema_term(CINEMA_LIGHTING, inferred["lighting"], "cinematic_natural", "lighting")
+    angle_desc = _resolve_cinema_term(CINEMA_ANGLES, inferred["camera_angle"], "eye_level", "camera_angle")
+    speed_key = (cinema.speed or "normal").strip().lower()
+    speed_desc = CINEMA_SPEEDS.get(speed_key, CINEMA_SPEEDS["normal"])
+    style_desc = _resolve_optional_cinema_term(CINEMA_STYLES, getattr(cinema, "visual_style", None))
+    audio_desc = _resolve_optional_cinema_term(CINEMA_AUDIO_MOODS, getattr(cinema, "audio_mood", None))
+
+    is_ltx = is_ltx2_model(target_model) if target_model else False
 
     # Check continuity with parent shot if present
     continuity_clause = ""
@@ -520,28 +698,730 @@ def distill_director_treatment(
         if char_desc:
             continuity_clause = f", maintaining identical character appearance: {char_desc}"
 
-    # 1. Anchor Keyframe Prompt (Stage 1: 2D Composition & Photorealism)
-    anchor_prompt = (
-        f"Masterpiece 8k cinematic shot, {frame_desc}, {scene_prompt}{continuity_clause}. "
-        f"Captured on {lens_desc}, {light_desc}. "
-        f"Impeccable facial anatomy, photorealistic textures, hyper-detailed composition, pristine cinematic color grading."
+    # 1. Anchor Keyframe Prompt (Stage 1: Still 2D Composition — no motion verbs, no buzzword soup)
+    anchor_parts: List[str] = []
+    if style_desc:
+        anchor_parts.append(f"{style_desc.rstrip('.')}.")
+    anchor_parts.append(
+        f"A {frame_desc} framed from a {angle_desc}: {clean_scene}{continuity_clause}."
+    )
+    anchor_parts.append(
+        f"Photographed on a {lens_desc} under {light_desc}, with crisp fine texture, natural depth of field, and film-grade color grading."
+    )
+    anchor_prompt = " ".join(anchor_parts)
+
+    # 2. Kinematic Motion Prompt (Stage 2: Video Physics, Optics, Lighting & Optional Soundscape)
+    motion_parts: List[str] = []
+    if style_desc:
+        motion_parts.append(f"{style_desc.rstrip('.')}.")
+
+    if is_i2v:
+        motion_parts.append(
+            f"Beginning seamlessly from the reference frame in a single continuous take, {clean_scene}{continuity_clause}."
+        )
+    else:
+        motion_parts.append(f"{clean_scene}{continuity_clause}.")
+
+    motion_parts.append(
+        f"Captured as a {frame_desc} from a {angle_desc} with a {cam_desc}, {speed_desc}."
+    )
+    motion_parts.append(
+        f"Illuminated by {light_desc} through a {lens_desc}, with richly detailed textures and cinematic depth."
     )
 
-    # 2. Kinematic Motion Prompt (Stage 2: Video Physics & Trajectory)
-    motion_prompt = (
-        f"{cam_desc}, {speed_tag}. "
-        f"{scene_prompt}. "
-        f"Fluid dynamic physical motion, organic cloth and hair flutter, realistic velocity and lighting shifts."
-    )
+    soundscape_text: Optional[str] = None
+    if is_ltx and native_audio:
+        soundscape_text = audio_desc or CINEMA_AUDIO_MOODS["natural_ambient"]
+        if not soundscape_text.endswith("."):
+            soundscape_text += "."
+        motion_parts.append(soundscape_text)
+    elif audio_desc:
+        soundscape_text = audio_desc
 
+    motion_prompt = " ".join(motion_parts)
+
+    dur_tag = f" (~{duration_s:.1f}s)" if duration_s else ""
     return DirectorTreatment(
-        scene_concept=f"Cinematic {cinema.shot_scale or 'medium'} sequence with {cinema.camera_motion or 'static'} camera dynamics",
+        scene_concept=(
+            f"Cinematic {inferred['shot_scale']} sequence ({inferred['camera_angle']}) "
+            f"with {inferred['camera_motion']} camera dynamics{dur_tag}"
+        ),
         anchor_prompt=anchor_prompt,
         motion_prompt=motion_prompt,
         camera_trajectory=cam_desc,
-        optical_framing=f"{frame_desc}, {lens_desc}",
+        optical_framing=f"{frame_desc}, {angle_desc}, {lens_desc}",
         lighting_setup=light_desc,
         continuity_notes=f"Linked to shot {parent_shot_context.get('shot_id')}" if parent_shot_context else "Standalone scene",
+        soundscape=soundscape_text,
+        enhanced_by_llm=False,
+        vision_grounded=False,
+        director_model=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# LLM / VLM Director & Storyboarder (Memory-Safe, Model-Aware, Vision-Grounded)
+# ---------------------------------------------------------------------------
+
+def _normalize_enhance_mode(value: Union[bool, str, None]) -> str:
+    if isinstance(value, bool):
+        return "always" if value else "never"
+    raw = str(value or "auto").strip().lower()
+    if raw in ("always", "true", "yes", "on", "1"):
+        return "always"
+    if raw in ("never", "false", "no", "off", "0"):
+        return "never"
+    return "auto"
+
+
+def _strip_reasoning_and_fences(raw_text: str) -> str:
+    """Strips <think>...</think> blocks, markdown fences, and surrounding quotes."""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text or "", flags=re.DOTALL | re.IGNORECASE).strip()
+    cleaned = re.sub(r"^```(?:json|text|markdown)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _format_llm_prompt(llm_eng: Any, system_prompt: str, user_prompt: str) -> str:
+    """Applies the text LLM's chat template when available; VLMs handle templating inside generate_stream."""
+    backend = getattr(llm_eng, "backend", None)
+    if backend in ("vlm", "bonsai2"):
+        return f"{system_prompt}\n\n{user_prompt}"
+
+    tok = getattr(llm_eng, "tokenizer", None)
+    if tok is not None and hasattr(tok, "apply_chat_template"):
+        try:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+            return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        except Exception as exc:
+            logger.debug(f"Director LLM apply_chat_template fallback: {exc}")
+    return f"{system_prompt}\n\n{user_prompt}\n\nResponse:"
+
+
+async def _invoke_director_llm(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    image_path: Optional[Path] = None,
+    director_model: Optional[str] = None,
+    max_tokens: int = 420,
+    temperature: float = 0.65,
+    evict_after_if_loaded: bool = True,
+) -> Tuple[Optional[str], bool, Optional[str]]:
+    """Invokes a local LLM/VLM (or optional peer TPM_DIRECTOR_LLM_URL) safely.
+
+    Returns `(raw_output_or_None, used_vision, model_id_used)`.
+    Never raises on unavailable LLM — returns `(None, False, None)` so callers
+    can fall back gracefully to deterministic cinematography prose.
+    """
+    llm_eng = getattr(state, "engine", None)
+    loaded_temp = False
+
+    # 1. If no local LLM is loaded, auto-select explicit director_model, TPM_DIRECTOR_MODEL, or TPM_STANDBY_MODEL
+    target_dir_model = _resolve_auto_director_model(director_model)
+    if llm_eng is None and target_dir_model:
+        if (
+            state.busy_counts.get("video", 0) == 0
+            and state.busy_counts.get("image", 0) == 0
+            and state.busy_counts.get("3d", 0) == 0
+        ):
+            try:
+                # Evict any idle heavy engines first so temporary 4B VLM never stacks on top
+                evicted_idle = False
+                if getattr(state, "image_engine", None) is not None:
+                    state.unload_image_engine()
+                    evicted_idle = True
+                if getattr(state, "three_d_engine", None) is not None:
+                    state.unload_3d_engine()
+                    evicted_idle = True
+                if getattr(state, "video_engine", None) is not None:
+                    state.unload_video_engine()
+                    evicted_idle = True
+                if evicted_idle:
+                    reclaim_metal_memory()
+                logger.info(f"Director Stage 0: loading temporary director model '{target_dir_model}'...")
+                kv_size = int(getattr(state, "default_max_kv_size", 16384) or 16384)
+                llm_eng = await state.load_engine(target_dir_model, max_kv_size=kv_size)
+                loaded_temp = True
+            except Exception as exc:
+                logger.warning(f"Director Stage 0: failed to load director model '{target_dir_model}': {exc}")
+                llm_eng = None
+
+    # 2. Local MLX LLM / VLM path
+    if llm_eng is not None and state.busy_counts.get("text", 0) == 0:
+        model_id = getattr(llm_eng, "model_id", None) or getattr(state, "active_model_id", None) or director_model or "local-llm"
+        is_vlm = getattr(llm_eng, "backend", None) in ("vlm", "bonsai2")
+        use_images = [str(image_path)] if (is_vlm and image_path is not None and Path(image_path).is_file()) else None
+        prompt_text = _format_llm_prompt(llm_eng, system_prompt, user_prompt)
+        loop = asyncio.get_running_loop()
+
+        try:
+            def _run_local() -> str:
+                with state.active_inference("text"):
+                    gen_kwargs: Dict[str, Any] = {
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                        "show_reasoning": False,
+                    }
+                    if use_images:
+                        gen_kwargs["images"] = use_images
+                    chunks = list(llm_eng.generate_stream(prompt_text, **gen_kwargs))
+                return "".join(
+                    c if isinstance(c, str) else str(getattr(c, "text", None) or (c.get("text", "") if isinstance(c, dict) else ""))
+                    for c in chunks
+                )
+
+            raw = await loop.run_in_executor(state.mlx_executor, _run_local)
+            cleaned = _strip_reasoning_and_fences(raw)
+            if cleaned:
+                return cleaned, bool(use_images), str(model_id)
+        except Exception as exc:
+            logger.warning(f"Director Stage 0 local LLM synthesis failed (falling back to template): {exc}")
+        finally:
+            if loaded_temp and evict_after_if_loaded:
+                logger.info("Director Stage 0: evicting temporary director LLM and reclaiming Metal memory...")
+                state.unload_text_engine()
+                reclaim_metal_memory()
+
+    # 3. Optional peer LLM server via TPM_DIRECTOR_LLM_URL (e.g. http://127.0.0.1:2506)
+    peer_url = (os.environ.get("TPM_DIRECTOR_LLM_URL") or "").strip().rstrip("/")
+    if peer_url:
+        endpoint = peer_url if peer_url.endswith("/v1/chat/completions") else f"{peer_url}/v1/chat/completions"
+        try:
+            import httpx
+
+            user_content: Any = user_prompt
+            used_vision = False
+            if image_path is not None and Path(image_path).is_file():
+                mime_type = mimetypes.guess_type(str(image_path))[0] or "image/png"
+                b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+                user_content = [
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                    {"type": "text", "text": user_prompt},
+                ]
+                used_vision = True
+
+            body: Dict[str, Any] = {
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "stream": False,
+            }
+            if director_model:
+                body["model"] = director_model
+
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                r = await client.post(endpoint, json=body)
+                if r.status_code == 200:
+                    data = r.json()
+                    content = (
+                        data.get("choices", [{}])[0]
+                        .get("message", {})
+                        .get("content", "")
+                    )
+                    cleaned = _strip_reasoning_and_fences(content)
+                    if cleaned:
+                        return cleaned, used_vision, str(data.get("model") or peer_url)
+        except Exception as exc:
+            logger.warning(f"Director Stage 0 peer LLM request failed ({endpoint}): {exc}")
+
+    return None, False, None
+
+
+def _duration_beat_instruction(duration_s: float) -> str:
+    if duration_s <= 3.6:
+        return f"Duration is ~{duration_s:.1f}s: choreograph 1 crisp, continuous uninterrupted motion beat."
+    if duration_s <= 6.2:
+        return f"Duration is ~{duration_s:.1f}s: choreograph 2 smooth chronological beats ('Initially...', 'A moment later...')."
+    return (
+        f"Duration is ~{duration_s:.1f}s: choreograph 3 evolving chronological beats "
+        "(opening action -> mid-clip progression -> natural settling payoff) to avoid repetitive looping."
+    )
+
+
+def _build_director_prompts(
+    *,
+    scene_prompt: str,
+    cinema: CinematographyConfig,
+    baseline: DirectorTreatment,
+    is_ltx: bool,
+    native_audio: bool,
+    duration_s: float,
+    has_image: bool,
+    remix_mode: str,
+    needs_anchor_prompt: bool,
+    parent_shot_context: Optional[Dict[str, Any]],
+) -> Tuple[str, str]:
+    """Constructs system & user prompts tailored to LTX-2.5 (audio-visual prose), Wan2.2, and Vision I2V."""
+    beat_guide = _duration_beat_instruction(duration_s)
+    raw_angle = getattr(cinema, "camera_angle", None)
+    angle_desc = (
+        ""
+        if _is_auto_choice(raw_angle)
+        else _resolve_cinema_term(CINEMA_ANGLES, raw_angle, "eye_level", "camera_angle")
+    )
+    style_desc = _resolve_optional_cinema_term(CINEMA_STYLES, getattr(cinema, "visual_style", None))
+    audio_desc = _resolve_optional_cinema_term(CINEMA_AUDIO_MOODS, getattr(cinema, "audio_mood", None))
+
+    if is_ltx:
+        if has_image:
+            if remix_mode == "edit_then_animate":
+                fidelity_rule = (
+                    "Keep the subject's identity, anatomy, and design faithful to the reference image, while placing it seamlessly "
+                    "into the newly requested environment, pose, lighting, and background. First craft an image-edit instruction for Stage 1, "
+                    "then narrate the animated video starting from that edited frame."
+                )
+            elif remix_mode == "guide":
+                fidelity_rule = (
+                    "Honor the reference image's composition and subject while smoothly transforming style, atmosphere, or motion as instructed."
+                )
+            else:
+                fidelity_rule = (
+                    "Keep the opening frame strictly faithful to the reference image's subject, wardrobe, lighting, setting, and framing; "
+                    "narrate a single continuous take starting from this exact frame."
+                )
+            system_prompt = (
+                "You are an expert Film Director and Cinematographer writing a single, highly detailed audio-visual video prompt "
+                "for an Image-to-Video model (LTX-2.5).\n"
+                f"1. FIRST-FRAME GROUNDING: {fidelity_rule}\n"
+                "2. Begin immediately with concrete visual action (never 'The scene opens...' or 'We see...').\n"
+                "3. Describe objective, observable details only: materials, clothing, lighting direction, textures, spatial depth, and physical motion.\n"
+                "4. Weave the requested shot scale, camera viewpoint angle, camera motion, lens look, and lighting naturally into flowing prose (no tag lists or labels).\n"
+                f"5. {beat_guide}\n"
+                + (
+                    "6. Integrate a natural, believable soundscape (ambient room tone, foley, footsteps, wind, subtle score or quoted dialogue if implied) directly inside the paragraph.\n"
+                    if native_audio
+                    else "6. Focus strictly on visual motion and atmosphere (no audio descriptions).\n"
+                )
+                + (
+                    "7. Return strict JSON with keys 'scene_concept' (<=15 words), 'anchor_prompt' (concise 40-80 word image-edit instruction preserving the subject from the reference image while placing it in the new setting/pose/lighting), "
+                    "'motion_prompt' (140-200 word single continuous chronological audio-visual paragraph animating from that edited frame), and 'soundscape' (1 concise sentence summarizing the audio)."
+                    if needs_anchor_prompt
+                    else "7. Output ONE rich, continuous paragraph of ~140-200 words. No preamble, no markdown, no bullet points, no labels."
+                )
+            )
+        else:
+            system_prompt = (
+                "You are an expert Film Director and Cinematographer expanding a user's short idea into a rich, lossless "
+                "audio-visual video prompt matching LTX-2.5's training caption style.\n"
+                "1. Preserve every element the user requested without contradicting or dropping anything.\n"
+                "2. Begin immediately with concrete visual action or detail (never 'The scene opens...', 'We see...', or 'There is...').\n"
+                "3. Objective, observable description only: environment materials, textures, lighting direction, colors, wardrobe, posture, spatial depth, and realistic physics.\n"
+                "4. Weave shot scale, camera viewpoint angle, camera movement, lens aesthetic, and lighting naturally into flowing prose (never as comma-separated tag lists).\n"
+                f"5. {beat_guide}\n"
+                + (
+                    "6. Integrate a complete, organic soundscape (environmental ambience, foley, subtle score, or quoted speech if implied) naturally inside the same paragraph.\n"
+                    if native_audio
+                    else "6. Visual direction only — omit audio descriptions.\n"
+                )
+                + (
+                    "7. Return strict JSON with keys 'scene_concept' (<=15 words), 'anchor_prompt' (60-90 word still-frame photograph description with zero motion verbs), "
+                    "'motion_prompt' (140-200 word single continuous chronological audio-visual paragraph), and 'soundscape' (1 concise sentence summarizing the audio)."
+                    if needs_anchor_prompt
+                    else "7. Output ONE rich, continuous paragraph of ~140-200 words. No JSON, no preamble, no bullet points, no labels."
+                )
+            )
+    else:
+        # Wan2.2 / Phantom-Wan: style-first concise visual motion prose, no audio cues
+        system_prompt = (
+            "You are an expert Film Director writing a vivid, style-first visual video prompt for a diffusion video model.\n"
+            "1. Place any specified visual style first, then describe the subject, environment, lighting, textures, and clear physical motion.\n"
+            "2. Begin immediately with visual detail — avoid meta-phrases like 'The scene opens' or buzzwords like '8k masterpiece'.\n"
+            "3. Weave shot scale, camera angle, camera motion, lens look, and lighting naturally into flowing prose.\n"
+            f"4. {beat_guide}\n"
+            "5. Do NOT include audio or music descriptions.\n"
+            + (
+                "6. Return strict JSON with keys 'scene_concept' (<=15 words), 'anchor_prompt' (50-80 word still-frame composition prompt), "
+                "and 'motion_prompt' (90-140 word single paragraph visual motion prompt)."
+                if needs_anchor_prompt
+                else "6. Output ONE concise, vivid paragraph of ~90-140 words. No preamble, no markdown, no labels."
+            )
+        )
+
+    user_lines = [
+        f"User scene request: {scene_prompt.strip()}",
+        (
+            "Shot scale & framing: Choose the most cinematic shot scale that naturally fits the subject, setting, and action."
+            if _is_auto_choice(cinema.shot_scale)
+            else f"Shot scale: {baseline.optical_framing}"
+        ),
+        (
+            "Camera angle: Choose the most expressive camera viewpoint angle for the subject and motion."
+            if _is_auto_choice(getattr(cinema, "camera_angle", None))
+            else f"Camera angle: {angle_desc}"
+        ),
+        (
+            "Camera motion: Choose the most natural cinematic camera trajectory for the action (avoid turntable orbit unless appropriate)."
+            if _is_auto_choice(cinema.camera_motion)
+            else f"Camera motion: {baseline.camera_trajectory}"
+        ),
+        (
+            "Lighting: Choose the most fitting lighting and atmosphere matching the scene request."
+            if _is_auto_choice(cinema.lighting)
+            else f"Lighting: {baseline.lighting_setup}"
+        ),
+        f"Pacing: {cinema.speed or 'normal'}",
+        f"Target duration: {duration_s:.1f}s",
+    ]
+    if style_desc:
+        user_lines.append(f"Visual style (must be prominent): {style_desc}")
+    if is_ltx and native_audio and audio_desc:
+        user_lines.append(f"Soundscape / audio mood: {audio_desc}")
+    if parent_shot_context and parent_shot_context.get("character_desc"):
+        user_lines.append(f"Continuity from prior shot: {parent_shot_context['character_desc']}")
+    if has_image:
+        user_lines.append(f"Image remix mode: {remix_mode}")
+
+    return system_prompt, "\n".join(user_lines)
+
+
+def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """Extracts the first JSON object from an LLM response, tolerating surrounding prose."""
+    cleaned = _strip_reasoning_and_fences(text)
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
+async def synthesize_director_treatment(
+    req: SceneDirectorRequest,
+    parent_shot_context: Optional[Dict[str, Any]] = None,
+    resolved_image_path: Optional[Path] = None,
+    *,
+    evict_temp_llm: bool = True,
+) -> DirectorTreatment:
+    """Async AI Director Stage 0: upgrades deterministic baseline via local LLM/VLM when enabled & available.
+
+    Supports:
+      - User pre-edited overrides (`custom_motion_prompt` / `custom_anchor_prompt`)
+      - Vision-grounded I2V remix direction when `resolved_image_path` is provided and a VLM is loaded
+      - Model-aware LTX-2.5 audio-visual prose vs. Wan2.2 style-first visual prose
+      - Graceful fallback to the upgraded deterministic `distill_director_treatment()`
+    """
+    from tpm_mlx.engine_video import is_ltx2_model
+
+    cinema = req.cinematography or CinematographyConfig()
+    is_ltx = is_ltx2_model(req.video_model)
+    duration_s = float(req.num_frames) / max(int(req.fps or 16), 1)
+    has_image = resolved_image_path is not None or bool(req.anchor_image_url)
+
+    baseline = distill_director_treatment(
+        req.scene_prompt,
+        cinema,
+        parent_shot_context,
+        target_model=req.video_model,
+        duration_s=duration_s,
+        native_audio=bool(getattr(req, "native_audio", True)),
+        is_i2v=has_image,
+    )
+
+    # Respect pre-edited custom prompts from /v1/video/director/plan
+    custom_motion = (getattr(req, "custom_motion_prompt", None) or "").strip()
+    custom_anchor = (getattr(req, "custom_anchor_prompt", None) or "").strip()
+    if custom_motion or custom_anchor:
+        if custom_motion:
+            baseline.motion_prompt = custom_motion
+        if custom_anchor:
+            baseline.anchor_prompt = custom_anchor
+        return baseline
+
+    mode = _normalize_enhance_mode(getattr(req, "enhance_prompt", "auto"))
+    if mode == "never":
+        return baseline
+
+    word_count = len((req.scene_prompt or "").split())
+    # In 'auto' mode, don't overwrite already-detailed manual scripts (>85 words) unless grounding an image
+    if mode == "auto" and word_count >= 85 and resolved_image_path is None:
+        logger.info(f"Director Stage 0: prompt already detailed ({word_count} words); preserving user prose.")
+        return baseline
+
+    effective_remix_mode = _resolve_remix_mode(
+        (getattr(req, "remix_mode", "animate") or "animate").strip().lower(),
+        req.scene_prompt,
+    )
+    needs_anchor = (
+        (not getattr(req, "skip_anchor", False)) and (not has_image)
+    ) or (has_image and effective_remix_mode == "edit_then_animate")
+    system_prompt, user_prompt = _build_director_prompts(
+        scene_prompt=req.scene_prompt,
+        cinema=cinema,
+        baseline=baseline,
+        is_ltx=is_ltx,
+        native_audio=bool(getattr(req, "native_audio", True)),
+        duration_s=duration_s,
+        has_image=has_image,
+        remix_mode=effective_remix_mode,
+        needs_anchor_prompt=needs_anchor,
+        parent_shot_context=parent_shot_context,
+    )
+
+    raw_text, used_vision, model_used = await _invoke_director_llm(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        image_path=resolved_image_path,
+        director_model=getattr(req, "director_model", None),
+        max_tokens=520 if needs_anchor else 380,
+        temperature=0.65,
+        evict_after_if_loaded=evict_temp_llm,
+    )
+    if not raw_text:
+        return baseline
+
+    def _apply_auto_labels(tr: DirectorTreatment) -> None:
+        if _is_auto_choice(cinema.camera_motion):
+            tr.camera_trajectory = "Auto (AI Director's Choice)"
+        if _is_auto_choice(cinema.shot_scale) or _is_auto_choice(getattr(cinema, "camera_angle", None)):
+            tr.optical_framing = "Auto (AI Director's Choice)"
+        if _is_auto_choice(cinema.lighting):
+            tr.lighting_setup = "Auto (AI Director's Choice)"
+
+    if needs_anchor:
+        parsed = _extract_json_object(raw_text)
+        if parsed and isinstance(parsed.get("motion_prompt"), str) and parsed["motion_prompt"].strip():
+            baseline.motion_prompt = parsed["motion_prompt"].strip()
+            if isinstance(parsed.get("anchor_prompt"), str) and parsed["anchor_prompt"].strip():
+                baseline.anchor_prompt = parsed["anchor_prompt"].strip()
+            if isinstance(parsed.get("scene_concept"), str) and parsed["scene_concept"].strip():
+                baseline.scene_concept = parsed["scene_concept"].strip()
+            else:
+                baseline.scene_concept = f"AI Directed: {req.scene_prompt.strip()[:96]}"
+            if isinstance(parsed.get("soundscape"), str) and parsed["soundscape"].strip():
+                baseline.soundscape = parsed["soundscape"].strip()
+            _apply_auto_labels(baseline)
+            baseline.enhanced_by_llm = True
+            baseline.vision_grounded = used_vision
+            baseline.director_model = model_used
+            return baseline
+
+    # Clean single-paragraph motion prompt output
+    paragraph = " ".join(line.strip() for line in raw_text.splitlines() if line.strip()).strip('"\'“”')
+    if len(paragraph.split()) >= 12:
+        baseline.motion_prompt = paragraph
+        baseline.scene_concept = f"AI Directed: {req.scene_prompt.strip()[:96]}"
+        _apply_auto_labels(baseline)
+        baseline.enhanced_by_llm = True
+        baseline.vision_grounded = used_vision
+        baseline.director_model = model_used
+        logger.info(
+            f"Director Stage 0 enhanced prompt via '{model_used}' "
+            f"(vision_grounded={used_vision}, words={len(paragraph.split())})."
+        )
+    return baseline
+
+
+def _build_deterministic_storyboard(req: StoryboardRequest) -> StoryboardResponse:
+    """Deterministic multi-shot cinematographic arc fallback (Establishing -> Action -> Payoff)."""
+    n = max(2, min(6, int(req.num_shots)))
+    per_shot_dur = max(1.0, min(10.0, round(float(req.total_duration_s) / n, 1)))
+    concept = req.narrative_concept.strip().rstrip(".")
+    audio_hint = _resolve_optional_cinema_term(CINEMA_AUDIO_MOODS, req.audio_mood)
+
+    arc_templates = [
+        ("wide_shot", "eye_level", "dolly_in", "cinematic_natural", "crossfade", False,
+         f"Establishing view introducing the world and central subject of {concept}"),
+        ("medium_shot", "front_facing", "tracking_shot", "cinematic_natural", "cut", True,
+         f"Dynamic central action developing {concept} with heightened momentum and expressive movement"),
+        ("close_up", "low_angle", "dolly_in", "golden_hour", "fade", True,
+         f"Intimate emotional payoff and intricate detail culminating {concept}"),
+        ("wide_shot", "high_angle", "dolly_out", "golden_hour", "crossfade", True,
+         f"Lingering pull-back revealing the aftermath and environmental scale of {concept}"),
+        ("medium_shot", "over_the_shoulder", "pan_right", "volumetric_god_rays", "cut", True,
+         f"Transitional perspective deepening the spatial atmosphere of {concept}"),
+        ("extreme_close_up", "eye_level", "static", "cinematic_natural", "fade", True,
+         f"Final micro-detail resonance closing {concept}"),
+    ]
+
+    shots: List[ChainedShot] = []
+    for idx in range(n):
+        if idx == 0:
+            tpl = arc_templates[0]
+        elif idx == n - 1:
+            tpl = arc_templates[2] if n <= 3 else arc_templates[3]
+        else:
+            tpl = arc_templates[1 if idx % 2 == 1 else min(idx + 2, len(arc_templates) - 1)]
+
+        scale, angle, motion, light, trans, cont, prompt_txt = tpl
+        shots.append(
+            ChainedShot(
+                prompt=prompt_txt,
+                shot_scale=scale,
+                camera_angle=angle,
+                camera_motion=motion,
+                lighting=light,
+                soundscape=audio_hint,
+                duration_s=per_shot_dur,
+                transition_to_next=trans if idx < n - 1 else "cut",
+                continuity_with_previous=cont if idx > 0 else False,
+            )
+        )
+
+    return StoryboardResponse(
+        narrative_concept=req.narrative_concept,
+        style_prefix=req.style_prefix,
+        characters=dict(req.characters or {}),
+        shots=shots,
+        total_duration_s=round(sum(s.duration_s for s in shots), 2),
+        enhanced_by_llm=False,
+        director_model=None,
+    )
+
+
+async def generate_storyboard(
+    req: StoryboardRequest,
+    *,
+    evict_temp_llm: bool = True,
+) -> StoryboardResponse:
+    """Decomposes a single story concept into a coherent multi-shot cinematic storyboard."""
+    fallback = _build_deterministic_storyboard(req)
+    mode = _normalize_enhance_mode(req.enhance_prompt)
+    if mode == "never":
+        return fallback
+
+    valid_scales = sorted(CINEMA_FRAMINGS.keys())
+    valid_angles = sorted(CINEMA_ANGLES.keys())
+    valid_motions = sorted(CINEMA_TRAJECTORIES.keys())
+    valid_lights = sorted(CINEMA_LIGHTING.keys())
+    valid_transitions = ["cut", "crossfade", "whip_pan", "fade", "dissolve"]
+
+    system_prompt = (
+        "You are an acclaimed Film Director and Storyboard Artist. Break the user's narrative concept into a cohesive "
+        f"{req.num_shots}-shot cinematic sequence totaling ~{req.total_duration_s:.1f} seconds.\n"
+        "Vary shot scale and camera movement purposefully across the narrative arc (e.g. establishing wide -> medium action -> close-up payoff).\n"
+        "Return ONLY valid JSON with this exact schema:\n"
+        "{\n"
+        '  "style_prefix": "shared visual aesthetic across all shots",\n'
+        '  "characters": {"CharacterName": "consistent visual appearance"},\n'
+        '  "shots": [\n'
+        "    {\n"
+        '      "prompt": "vivid 40-80 word observable shot description with clear physical motion",\n'
+        f'      "shot_scale": one of {valid_scales},\n'
+        f'      "camera_angle": one of {valid_angles},\n'
+        f'      "camera_motion": one of {valid_motions},\n'
+        f'      "lighting": one of {valid_lights},\n'
+        '      "soundscape": "1 concise sentence describing ambient sound and foley for this shot",\n'
+        '      "duration_s": float between 2.0 and 8.0,\n'
+        f'      "transition_to_next": one of {valid_transitions},\n'
+        '      "continuity_with_previous": boolean\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "No markdown, no commentary — JSON only."
+    )
+
+    user_lines = [
+        f"Narrative concept: {req.narrative_concept.strip()}",
+        f"Number of shots: {req.num_shots}",
+        f"Total duration target: {req.total_duration_s:.1f}s",
+    ]
+    if req.style_prefix:
+        user_lines.append(f"Required visual style: {req.style_prefix}")
+    if req.characters:
+        user_lines.append(f"Required characters: {json.dumps(req.characters)}")
+    if req.audio_mood:
+        user_lines.append(f"Audio mood: {req.audio_mood}")
+
+    raw_text, _, model_used = await _invoke_director_llm(
+        system_prompt=system_prompt,
+        user_prompt="\n".join(user_lines),
+        director_model=req.director_model,
+        max_tokens=900,
+        temperature=0.7,
+        evict_after_if_loaded=evict_temp_llm,
+    )
+    if not raw_text:
+        return fallback
+
+    parsed = _extract_json_object(raw_text)
+    if not parsed or not isinstance(parsed.get("shots"), list) or len(parsed["shots"]) < 2:
+        logger.warning("Director Storyboarder: LLM returned invalid JSON shot list; using deterministic arc.")
+        return fallback
+
+    cleaned_shots: List[ChainedShot] = []
+    default_dur = max(1.0, min(10.0, round(float(req.total_duration_s) / max(len(parsed["shots"]), 1), 1)))
+    for idx, item in enumerate(parsed["shots"][: max(2, min(6, req.num_shots))]):
+        if not isinstance(item, dict):
+            continue
+        p_txt = str(item.get("prompt") or "").strip()
+        if not p_txt:
+            continue
+        scale = str(item.get("shot_scale") or "medium_shot").strip().lower()
+        if scale not in CINEMA_FRAMINGS:
+            scale = "medium_shot"
+        angle = str(item.get("camera_angle") or "eye_level").strip().lower()
+        if angle not in CINEMA_ANGLES:
+            angle = "eye_level"
+        motion = str(item.get("camera_motion") or "static").strip().lower()
+        if motion not in CINEMA_TRAJECTORIES:
+            motion = "static"
+        light = str(item.get("lighting") or "cinematic_natural").strip().lower()
+        if light not in CINEMA_LIGHTING:
+            light = "cinematic_natural"
+        trans = str(item.get("transition_to_next") or "cut").strip().lower()
+        if trans not in TRANSITION_MAP:
+            trans = "cut"
+        try:
+            dur = max(1.0, min(10.0, float(item.get("duration_s") or default_dur)))
+        except (TypeError, ValueError):
+            dur = default_dur
+        sound = str(item.get("soundscape") or "").strip() or None
+        cont = bool(item.get("continuity_with_previous", idx > 0)) if idx > 0 else False
+
+        cleaned_shots.append(
+            ChainedShot(
+                prompt=p_txt,
+                shot_scale=scale,
+                camera_angle=angle,
+                camera_motion=motion,
+                lighting=light,
+                soundscape=sound,
+                duration_s=round(dur, 1),
+                transition_to_next=trans,
+                continuity_with_previous=cont,
+            )
+        )
+
+    if len(cleaned_shots) < 2:
+        return fallback
+
+    style_out = req.style_prefix or (
+        str(parsed.get("style_prefix")).strip() if parsed.get("style_prefix") else None
+    )
+    chars_out: Dict[str, str] = {}
+    if isinstance(parsed.get("characters"), dict):
+        for k, v in parsed["characters"].items():
+            if str(k).strip() and str(v).strip():
+                chars_out[str(k).strip()] = str(v).strip()
+    if req.characters:
+        chars_out.update(req.characters)
+
+    return StoryboardResponse(
+        narrative_concept=req.narrative_concept,
+        style_prefix=style_out,
+        characters=chars_out,
+        shots=cleaned_shots,
+        total_duration_s=round(sum(s.duration_s for s in cleaned_shots), 2),
+        enhanced_by_llm=True,
+        director_model=model_used,
     )
 
 
@@ -592,9 +1472,35 @@ class SceneDirectorPipeline:
         cinema = req.cinematography or CinematographyConfig()
         parent_ctx = SCENE_REGISTRY.get(req.parent_shot_id) if req.parent_shot_id else None
 
-        # Stage 0: AI Director Treatment
+        from tpm_mlx.diffusion_video.image_io import (
+            compute_auto_aspect_size,
+            resolve_input_image_path,
+        )
+        from tpm_mlx.engine_video import is_ltx2_model
+
+        is_ltx = is_ltx2_model(req.video_model)
+        requested_remix_mode = (getattr(req, "remix_mode", "animate") or "animate").strip().lower()
+        remix_mode = _resolve_remix_mode(requested_remix_mode, req.scene_prompt)
+        if requested_remix_mode == "auto":
+            logger.info(f"Smart Remix auto-selected '{remix_mode}' for prompt: '{req.scene_prompt[:80]}'")
+        eff_w, eff_h = req.width, req.height
+        eff_binding = "auto"
+        eff_strength = 1.0
+
+        # Resolve user-supplied anchor image early so Stage 0 VLM can inspect Frame 0 directly
+        resolved_src: Optional[Path] = None
+        public_src_url: Optional[str] = None
+        if req.anchor_image_url:
+            resolved_src, public_src_url = resolve_input_image_path(str(req.anchor_image_url))
+
+        # Stage 0: AI Director Treatment (LLM/VLM enhanced when available, deterministic fallback otherwise)
         logger.info(f"AI Director analyzing scene intent for shot '{shot_id}'...")
-        treatment = distill_director_treatment(req.scene_prompt, cinema, parent_ctx)
+        treatment = await synthesize_director_treatment(
+            req,
+            parent_shot_context=parent_ctx,
+            resolved_image_path=resolved_src,
+            evict_temp_llm=True,
+        )
 
         resp = SceneDirectorResponse(
             created=int(time.time()),
@@ -603,12 +1509,17 @@ class SceneDirectorPipeline:
             status="processing",
             stage="anchor_generation",
             director_treatment=treatment,
-            anchor_image_url=req.anchor_image_url,
+            anchor_image_url=public_src_url or req.anchor_image_url,
             progress=0.1,
         )
         self.active_tasks[shot_id] = resp
         if progress_cb:
-            progress_cb(0.1, "Director Analysis Complete")
+            dir_note = (
+                "Director VLM Analysis Complete"
+                if treatment.vision_grounded
+                else ("Director LLM Analysis Complete" if treatment.enhanced_by_llm else "Director Analysis Complete")
+            )
+            progress_cb(0.1, dir_note)
 
         loop = asyncio.get_running_loop()
 
@@ -631,7 +1542,7 @@ class SceneDirectorPipeline:
                 target_num_frames = align_frames_to_audio(audio_dur, fps=req.fps)
                 logger.info(f"fit_video_to_audio: aligned num_frames {req.num_frames} -> {target_num_frames} ({audio_dur:.2f}s audio)")
 
-        # Stage 1: Anchor Keyframe Generation
+        # Stage 1: Anchor Keyframe Generation / Image Remix
         if self.is_cancelled(shot_id):
             self._clear_cancel(shot_id)
             resp.status = "cancelled"
@@ -641,11 +1552,76 @@ class SceneDirectorPipeline:
         if getattr(req, "skip_anchor", False) and not req.anchor_image_url:
             logger.info("skip_anchor=True: Bypassing Stage 1 anchor keyframing for direct T2V synthesis.")
             resp.progress = 0.4
-        elif req.anchor_image_url:
-            logger.info(f"Using user-supplied anchor image: {req.anchor_image_url}")
-            anchor_image_path = req.anchor_image_url
-            resp.anchor_image_url = req.anchor_image_url
-            resp.progress = 0.4
+        elif resolved_src is not None:
+            if bool(getattr(req, "auto_aspect", True)):
+                new_w, new_h = compute_auto_aspect_size(
+                    resolved_src, eff_w, eff_h, divisor=64 if is_ltx else 32
+                )
+                if (new_w, new_h) != (eff_w, eff_h):
+                    logger.info(f"auto_aspect: adjusted scene size {eff_w}x{eff_h} -> {new_w}x{new_h} from anchor image.")
+                    eff_w, eff_h = new_w, new_h
+
+            if remix_mode == "edit_then_animate":
+                resp.stage = "anchor_edit"
+                logger.info(f"Executing Stage 1 (Image Edit Remix) using {req.anchor_model}...")
+                if progress_cb:
+                    progress_cb(0.2, f"Remixing Anchor Image ({req.anchor_model})")
+
+                img_engine = await state.get_or_load_image_engine(req.anchor_model)
+                if not getattr(img_engine, "supports_editing", False):
+                    raise ValueError(
+                        f"Anchor model '{req.anchor_model}' does not support instruction-based image editing. "
+                        "Use 'OsaurusAI/Qwen-Image-2.1-Turbo-mflux-4bit' or 'mlx-community/FLUX.2-klein-9B'."
+                    )
+                edit_instruction = (
+                    getattr(req, "edit_prompt", None)
+                    or (treatment.anchor_prompt if treatment.enhanced_by_llm else None)
+                    or req.scene_prompt
+                ).strip()
+
+                def _run_anchor_edit():
+                    with state.active_inference("image"):
+                        out_name = f"remix_anchor_{shot_id}.png"
+                        out_path = state.images_dir / out_name
+                        state.images_dir.mkdir(parents=True, exist_ok=True)
+                        img_engine.edit(
+                            image_paths=[str(resolved_src)],
+                            prompt=edit_instruction,
+                            size=f"{eff_w}x{eff_h}",
+                            seed=req.seed,
+                            output_path=out_path,
+                        )
+                        return out_path
+
+                anchor_image_path = await loop.run_in_executor(state.mlx_executor, _run_anchor_edit)
+                resp.anchor_image_url = f"/images/{anchor_image_path.name}"
+                resp.progress = 0.4
+                eff_binding = "replace"
+                eff_strength = float(req.image_strength) if req.image_strength is not None else 1.0
+                logger.info(
+                    f"Stage 1 remixed anchor saved at {anchor_image_path} ({get_active_memory_gb():.2f} GB RAM)."
+                )
+
+                # Memory Gate: Evict Image Engine & Reclaim Metal Unified Memory
+                logger.info("Engaging Memory Gate: Evicting Image Engine to clear RAM before video diffusion...")
+                state.unload_image_engine()
+                reclaim_metal_memory()
+                logger.info(f"Memory Gate cleared: Active memory at {get_active_memory_gb():.2f} GB RAM.")
+            elif remix_mode == "guide":
+                logger.info(f"Using user-supplied anchor image with LTX guidance remix: {resolved_src}")
+                anchor_image_path = resolved_src
+                resp.anchor_image_url = public_src_url
+                resp.progress = 0.4
+                eff_binding = "guide"
+                eff_strength = float(req.image_strength) if req.image_strength is not None else 0.75
+            else:
+                # Default: "animate" (fastest, keeps original frame 0 untouched)
+                logger.info(f"Using user-supplied anchor image for direct animation: {resolved_src}")
+                anchor_image_path = resolved_src
+                resp.anchor_image_url = public_src_url
+                resp.progress = 0.4
+                eff_binding = "replace"
+                eff_strength = float(req.image_strength) if req.image_strength is not None else 1.0
         else:
             logger.info(f"Executing Stage 1 (Anchor Keyframe Generation) using {req.anchor_model}...")
             if progress_cb:
@@ -661,7 +1637,7 @@ class SceneDirectorPipeline:
                     # Save anchor frame
                     img_res = img_engine.generate(
                         prompt=treatment.anchor_prompt,
-                        size=f"{req.width}x{req.height}",
+                        size=f"{eff_w}x{eff_h}",
                         seed=req.seed,
                         output_path=out_path,
                     )
@@ -693,9 +1669,6 @@ class SceneDirectorPipeline:
 
         vid_engine = await state.get_or_load_video_engine(req.video_model)
 
-        from tpm_mlx.engine_video import is_ltx2_model
-
-        is_ltx = is_ltx2_model(req.video_model)
         ltx_native_audio = bool(is_ltx and getattr(req, "native_audio", True))
 
         def _run_video():
@@ -704,10 +1677,13 @@ class SceneDirectorPipeline:
                     model=req.video_model,
                     prompt=treatment.motion_prompt,
                     image_url=str(anchor_image_path) if anchor_image_path else None,
+                    image_strength=eff_strength,
+                    image_binding=eff_binding,
+                    auto_aspect=False,
                     num_frames=target_num_frames,
                     fps=req.fps,
-                    width=req.width,
-                    height=req.height,
+                    width=eff_w,
+                    height=eff_h,
                     steps=None if (is_ltx and req.steps == 25) else (req.steps or 25),
                     seed=req.seed,
                     audio=ltx_native_audio,
@@ -722,7 +1698,11 @@ class SceneDirectorPipeline:
         # Stage 3: Completion & Telemetry
         elapsed = time.perf_counter() - t_start
         fps_gen = req.num_frames / max(elapsed, 0.001)
-        peak_mem = get_active_memory_gb()
+        vid_metrics = getattr(vid_response, "tpm_metrics", None)
+        peak_mem = max(
+            float(getattr(vid_metrics, "peak_memory_gb", 0.0) or 0.0),
+            float(get_active_memory_gb() or 0.0),
+        )
 
         video_url = vid_response.data[0].video_url if vid_response.data else None
 
@@ -761,7 +1741,8 @@ class SceneDirectorPipeline:
             fps_generated=round(fps_gen, 2),
             total_frames=target_num_frames,
             peak_memory_gb=round(peak_mem, 2),
-            resolution=f"{req.width}x{req.height}",
+            resolution=getattr(vid_metrics, "resolution", None) or f"{eff_w}x{eff_h}",
+            model=req.video_model,
         )
 
         resp.status = "completed"
@@ -808,7 +1789,36 @@ class SceneDirectorPipeline:
     ) -> ChainedDirectorResponse:
         chain_id = task_id or f"chain_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         t_start = time.perf_counter()
-        total_shots = len(req.shots)
+
+        effective_shots = list(req.shots or [])
+        effective_style = getattr(req, "style_prefix", None)
+        effective_chars = dict(getattr(req, "characters", None) or {})
+
+        if not effective_shots and getattr(req, "auto_storyboard", False):
+            if progress_cb:
+                progress_cb(0.02, "Drafting Multi-Shot Storyboard...")
+            sb = await generate_storyboard(
+                StoryboardRequest(
+                    narrative_concept=req.narrative_concept,
+                    num_shots=getattr(req, "num_shots", 3),
+                    total_duration_s=getattr(req, "total_duration_s", 15.0),
+                    style_prefix=effective_style,
+                    characters=effective_chars or None,
+                    model=req.model,
+                    enhance_prompt=getattr(req, "enhance_prompt", "auto"),
+                    director_model=getattr(req, "director_model", None),
+                ),
+                evict_temp_llm=True,
+            )
+            effective_shots = sb.shots
+            if not effective_style and sb.style_prefix:
+                effective_style = sb.style_prefix
+            if sb.characters:
+                merged_chars = dict(sb.characters)
+                merged_chars.update(effective_chars)
+                effective_chars = merged_chars
+
+        total_shots = len(effective_shots)
         logger.info(f"Executing AI Director Chained Sequence '{chain_id}' ({total_shots} shots, concept='{req.narrative_concept}')...")
 
         loop = asyncio.get_running_loop()
@@ -816,12 +1826,12 @@ class SceneDirectorPipeline:
         # Optional master Audio-First Stage (timing="before")
         master_audio_cfg = getattr(req, "audio_config", None)
         if master_audio_cfg and not master_audio_cfg.scene_context:
-            master_audio_cfg.scene_context = req.narrative_concept + ". " + " | ".join(s.prompt for s in req.shots)
+            master_audio_cfg.scene_context = req.narrative_concept + ". " + " | ".join(s.prompt for s in effective_shots)
         pre_master_audio: Optional[Path] = None
         master_audio_url: Optional[str] = None
         if master_audio_cfg and master_audio_cfg.enabled and master_audio_cfg.timing == "before":
             logger.info(f"Chained Audio-First Stage (before video): mode='{master_audio_cfg.mode}'...")
-            total_planned_dur = sum(s.duration_s for s in req.shots)
+            total_planned_dur = sum(s.duration_s for s in effective_shots)
             wav_path = state.audio_dir / f"chain_{chain_id}.wav"
             pre_master_audio, _ = await synthesize_director_audio(
                 master_audio_cfg,
@@ -837,7 +1847,7 @@ class SceneDirectorPipeline:
         previous_tail_image_path: Optional[Path] = None
         max_peak_mem_gb = 0.0
 
-        for idx, shot in enumerate(req.shots):
+        for idx, shot in enumerate(effective_shots):
             if self.is_cancelled(chain_id):
                 self._clear_cancel(chain_id)
                 logger.info(f"Chained sequence '{chain_id}' cancelled before shot {idx+1}/{total_shots}.")
@@ -863,8 +1873,8 @@ class SceneDirectorPipeline:
             is_continuation = idx > 0 and getattr(shot, "continuity_with_previous", False)
             shot_prompt = compose_chained_shot_prompt(
                 shot=shot,
-                style_prefix=getattr(req, "style_prefix", None),
-                characters=getattr(req, "characters", None),
+                style_prefix=effective_style,
+                characters=effective_chars or None,
                 is_continuation=is_continuation,
             )
 
@@ -952,7 +1962,7 @@ class SceneDirectorPipeline:
         master_mp4_path = state.videos_dir / master_name
 
         shot_paths = [state.videos_dir / Path(s_res.video_url).name for s_res in shot_results]
-        transitions = [s.transition_to_next for s in req.shots[:-1]]
+        transitions = [s.transition_to_next for s in effective_shots[:-1]]
         target_res = shot_resp.tpm_metrics.resolution if (shot_results and shot_resp and shot_resp.tpm_metrics) else (req.resolution or "640x368")
         if target_res == "preview":
             target_res = "640x368"

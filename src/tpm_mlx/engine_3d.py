@@ -16,6 +16,7 @@ import mlx.core as mx
 from PIL import Image
 
 from tpm_mlx.diffusion_3d import Hunyuan3DShapePipeline, export_mesh_files
+from tpm_mlx.diffusion_3d.flito import FLiToPipeline, is_flito_model
 from tpm_mlx.schemas.threed import (
     ThreeDGenerationRequest,
     ThreeDGenerationResponse,
@@ -77,13 +78,14 @@ class MLX3DEngine:
         self.model_id = model_id
         self.dtype = dtype
         self.pipeline: Optional[Hunyuan3DShapePipeline] = None
+        self.flito_pipeline: Optional[FLiToPipeline] = None
 
     @property
     def is_loaded(self) -> bool:
-        return self.pipeline is not None
+        return self.pipeline is not None or self.flito_pipeline is not None
 
     def load_pipeline(self, model_id: Optional[str] = None) -> None:
-        """Loads Hunyuan3DShapePipeline weights into Apple Silicon unified memory."""
+        """Loads Hunyuan3DShapePipeline or FLiToPipeline weights into Apple Silicon unified memory."""
         target_model = model_id or self.model_id
         if self.is_loaded and self.model_id == target_model:
             return
@@ -91,6 +93,16 @@ class MLX3DEngine:
         self.unload()
         logger.info(f"Loading 3D pipeline from '{target_model}' on MLX...")
         t_start = time.perf_counter()
+
+        if is_flito_model(target_model):
+            self.flito_pipeline = FLiToPipeline.from_pretrained(
+                model_id=target_model,
+                dtype=self.dtype,
+            )
+            self.model_id = target_model
+            elapsed = time.perf_counter() - t_start
+            logger.info(f"FLiTo 3D pipeline loaded successfully in {elapsed:.2f}s.")
+            return
 
         self.pipeline = Hunyuan3DShapePipeline.from_pretrained(
             weights_source=target_model,
@@ -105,6 +117,13 @@ class MLX3DEngine:
         if self.pipeline is not None:
             del self.pipeline
             self.pipeline = None
+        if self.flito_pipeline is not None:
+            try:
+                self.flito_pipeline.unload()
+            except Exception:
+                pass
+            del self.flito_pipeline
+            self.flito_pipeline = None
 
         reclaim_metal_memory()
         logger.info("3D Engine unloaded and Metal memory cache cleared.")
@@ -116,14 +135,16 @@ class MLX3DEngine:
     ) -> Tuple[ThreeDGenerationResponse, Dict[str, str]]:
         """Generates a watertight 3D mesh from input image or prompt."""
         # 1. Resolve or synthesize input reference image
+        target_model = req.model or self.model_id
         if req.image:
             reference_image = _resolve_image_input(req.image)
-            if not self.is_loaded or self.pipeline is None:
-                self.load_pipeline(req.model)
+            if not self.is_loaded or self.model_id != target_model:
+                self.load_pipeline(target_model)
         elif req.prompt:
             # Strict Sequential Chaining: If 3D pipeline is in memory (and not a test mock),
             # evict it before loading the 2D image diffusion engine to avoid concurrent 37+ GB spikes.
-            is_mock = "mock" in type(self.pipeline).__name__.lower()
+            active_pipe = self.flito_pipeline if is_flito_model(self.model_id) else self.pipeline
+            is_mock = active_pipe is not None and "mock" in type(active_pipe).__name__.lower()
             if self.is_loaded and not is_mock:
                 self.unload()
                 reclaim_metal_memory()
@@ -213,8 +234,8 @@ class MLX3DEngine:
             raise ValueError("Either 'image' or 'prompt' must be provided for 3D generation.")
 
         # Ensure 3D pipeline is fully loaded
-        if not self.is_loaded or self.pipeline is None:
-            self.load_pipeline(req.model)
+        if not self.is_loaded or self.model_id != target_model:
+            self.load_pipeline(target_model)
 
         # 2. Setup output directory and filenames
         if output_dir is None:
@@ -227,13 +248,93 @@ class MLX3DEngine:
         base_name = f"model_3d_{timestamp}_{seed_part}"
         base_path = out_dir / base_name
 
-        # 3. Track peak memory and invoke 3D generation pipeline
+        # 3A. Fast Native MLX FLiTo Path (1-step / 4-step -> 3DGS .ply/.spz + FlexiCubes SDF .glb/.usdz)
+        if is_flito_model(self.model_id):
+            if self.flito_pipeline is None:
+                self.load_pipeline(self.model_id)
+
+            raw_fmts = [f.lower().lstrip(".") for f in (req.export_formats or ["glb"])]
+            eff_formats = ["glb", "ply", "spz"] if raw_fmts == ["glb"] else raw_fmts
+
+            mx.reset_peak_memory()
+            start_time = time.perf_counter()
+
+            flito_res = self.flito_pipeline.generate(
+                image=reference_image,
+                steps=req.steps,
+                seed=req.seed,
+                auto_remove_bg=req.auto_remove_bg,
+                decode_sdf_mesh=bool(getattr(req, "sdf_mesh", True)),
+                output_base_path=base_path,
+                export_formats=eff_formats,
+            )
+
+            total_elapsed = time.perf_counter() - start_time
+            peak_mem_gb = (mx.get_peak_memory() / 1e9) if hasattr(mx, "get_peak_memory") else get_active_memory_gb()
+            exported_files: Dict[str, str] = {}
+            if flito_res.get("ply_path"):
+                exported_files["ply"] = str(flito_res["ply_path"])
+            if flito_res.get("spz_path"):
+                exported_files["spz"] = str(flito_res["spz_path"])
+
+            mesh = flito_res.get("mesh")
+            mesh_fmts = [f for f in eff_formats if f in ("glb", "usdz", "obj")]
+            if mesh is not None and mesh_fmts:
+                mesh_files = export_mesh_files(
+                    mesh=mesh,
+                    base_output_path=base_path,
+                    formats=mesh_fmts,
+                    reference_image=reference_image,
+                )
+                exported_files.update(mesh_files)
+
+            reclaim_metal_memory()
+
+            item = ThreeDModelItem()
+            for fmt, file_path in exported_files.items():
+                url_path = f"/models_3d/{Path(file_path).name}"
+                if fmt == "glb":
+                    item.glb_url = url_path
+                elif fmt == "usdz":
+                    item.usdz_url = url_path
+                elif fmt == "obj":
+                    item.obj_url = url_path
+                elif fmt == "ply":
+                    item.ply_url = url_path
+                elif fmt == "spz":
+                    item.spz_url = url_path
+
+            if req.response_format == "b64_json" and "glb" in exported_files:
+                with open(exported_files["glb"], "rb") as f:
+                    item.b64_json = base64.b64encode(f.read()).decode("utf-8")
+
+            timing_stats = flito_res.get("timing_breakdown", {})
+            metrics = ThreeDMetrics(
+                generation_time_s=round(total_elapsed, 2),
+                faces=len(mesh.faces) if mesh is not None else 0,
+                vertices=len(mesh.vertices) if mesh is not None else 0,
+                peak_memory_gb=round(peak_mem_gb, 2),
+                has_pbr_texture=bool(mesh is not None and getattr(getattr(mesh, "visual", None), "kind", "") in ("texture", "vertex")),
+                octree_resolution=64,
+                gaussian_count=int(flito_res.get("gaussian_count", 0)) or None,
+                backend="flito-mlx",
+                timing_breakdown={k: round(v, 2) for k, v in timing_stats.items()},
+            )
+            response = ThreeDGenerationResponse(
+                created=timestamp,
+                model=self.model_id,
+                data=[item],
+                tpm_metrics=metrics,
+            )
+            return response, exported_files
+
+        # 3B. Hunyuan3D-2.1 Path (track peak memory and invoke 3D generation pipeline)
         mx.reset_peak_memory()
         start_time = time.perf_counter()
 
         mesh, timing_stats = self.pipeline.generate(
             image=reference_image,
-            num_inference_steps=req.steps,
+            num_inference_steps=req.steps if req.steps is not None else 30,
             guidance_scale=req.guidance_scale if req.guidance_scale is not None else 5.0,
             octree_resolution=req.octree_resolution,
             target_face_count=req.target_face_count,
@@ -314,11 +415,13 @@ class MLX3DEngine:
             peak_memory_gb=round(peak_mem_gb, 2),
             has_pbr_texture=has_pbr,
             octree_resolution=req.octree_resolution,
+            backend="hunyuan3d-2.1",
             timing_breakdown={k: round(v, 2) for k, v in timing_stats.items()},
         )
 
         response = ThreeDGenerationResponse(
             created=timestamp,
+            model=self.model_id,
             data=[item],
             tpm_metrics=metrics,
         )

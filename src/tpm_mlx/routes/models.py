@@ -31,6 +31,7 @@ KNOWN_IMAGE_MODELS = [
 ]
 
 KNOWN_3D_MODELS = [
+    "apple/FLiTo",
     "dgrauet/hunyuan3d-2.1-mlx",
 ]
 
@@ -117,7 +118,7 @@ async def list_models():
                 "is_draft": False,
                 "is_image": False,
                 "is_3d": True,
-                "backend": "hunyuan3d-2.1",
+                "backend": "flito-mlx" if "flito" in state.loaded_3d_model_id.lower() else "hunyuan3d-2.1",
                 "status": "ready",
             })
 

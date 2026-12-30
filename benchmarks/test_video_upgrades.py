@@ -40,6 +40,11 @@ def test_ltx2_pipeline_and_engine_dispatch(tmp_path):
     assert is_ltx2_model("PocketAiHub/Wan2.2-T2V-A14B-MLX") is False
 
     out_mp4 = tmp_path / "ltx_out.mp4"
+    start_png = tmp_path / "start.png"
+    end_png = tmp_path / "end.png"
+    Image.new("RGB", (96, 64), color=(100, 150, 200)).save(start_png)
+    Image.new("RGB", (96, 64), color=(200, 150, 100)).save(end_png)
+
     with patch("mlx_video.models.ltx_2.generate.generate_video") as mock_gen, \
          patch("mlx.core.get_peak_memory", return_value=int(6.5 * 1e9)):
         def _fake_gen(**kwargs):
@@ -59,8 +64,8 @@ def test_ltx2_pipeline_and_engine_dispatch(tmp_path):
             height=520,
             num_frames=95,
             fps=24,
-            image_url="/tmp/start.png",
-            end_image_url="/tmp/end.png",
+            image_url=str(start_png),
+            end_image_url=str(end_png),
             audio=True,
             pipeline_mode="distilled",
             loras=[{"path": "/tmp/distill.safetensors", "strength": 0.8}],
@@ -74,8 +79,8 @@ def test_ltx2_pipeline_and_engine_dispatch(tmp_path):
         assert kw["num_frames"] == 97
         assert kw["num_inference_steps"] == 8
         assert kw["audio"] is True
-        assert kw["image"] == "/tmp/start.png"
-        assert kw["end_image"] == "/tmp/end.png"
+        assert kw["image"] == str(start_png.resolve())
+        assert kw["end_image"] == str(end_png.resolve())
         assert kw["lora_path"] == "/tmp/distill.safetensors"
         assert kw["lora_strength"] == 0.8
         assert resp.tpm_metrics.peak_memory_gb == 6.5

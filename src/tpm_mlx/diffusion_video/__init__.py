@@ -12,6 +12,11 @@ from tpm_mlx.diffusion_video.pipeline import FastFramesPipeline
 from tpm_mlx.diffusion_video.wan_dit import Wan21Pipeline
 from tpm_mlx.diffusion_video.wan22_pipeline import Wan22Pipeline
 from tpm_mlx.diffusion_video.ltx2_pipeline import LTX2Pipeline
+from tpm_mlx.diffusion_video.image_io import (
+    compute_auto_aspect_size,
+    resolve_input_image_path,
+    save_uploaded_remix_image,
+)
 
 __all__ = [
     "FastFramesConfig",
@@ -26,4 +31,7 @@ __all__ = [
     "Wan21Pipeline",
     "Wan22Pipeline",
     "LTX2Pipeline",
+    "compute_auto_aspect_size",
+    "resolve_input_image_path",
+    "save_uploaded_remix_image",
 ]

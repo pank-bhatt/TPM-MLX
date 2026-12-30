@@ -100,24 +100,41 @@ def update_process_title(
         try:
             from tpm_mlx import state
             active_models = []
-            if getattr(state, "loaded_model_id", None):
-                m_name = state.loaded_model_id.split("/")[-1]
-                active_models.append(f"llm:{m_name}")
-            if getattr(state, "image_engine", None) and getattr(state.image_engine, "model_name", None):
-                m_name = getattr(state.image_engine, "model_name", "loaded").split("/")[-1]
-                active_models.append(f"img:{m_name}")
-            if getattr(state, "video_engine", None) and getattr(state.video_engine, "model_id", None):
-                m_name = getattr(state.video_engine, "model_id", "loaded").split("/")[-1]
-                active_models.append(f"vid:{m_name}")
-            if getattr(state, "three_d_engine", None) and getattr(state.three_d_engine, "model_name", None):
-                m_name = getattr(state.three_d_engine, "model_name", "loaded").split("/")[-1]
-                active_models.append(f"3d:{m_name}")
+            seen = set()
+
+            def _add_model(prefix: str, model_id: Optional[str]) -> None:
+                if not model_id:
+                    return
+                m_name = str(model_id).split("/")[-1]
+                key = f"{prefix}:{m_name}"
+                if key not in seen:
+                    seen.add(key)
+                    active_models.append(key)
+
+            loaded_id = getattr(state, "loaded_model_id", None)
+            if loaded_id:
+                if hasattr(state, "is_video_repo") and state.is_video_repo(loaded_id):
+                    _add_model("vid", loaded_id)
+                elif hasattr(state, "is_3d_repo") and state.is_3d_repo(loaded_id):
+                    _add_model("3d", loaded_id)
+                elif hasattr(state, "is_image_repo") and state.is_image_repo(loaded_id):
+                    _add_model("img", loaded_id)
+                else:
+                    _add_model("llm", loaded_id)
+
+            if getattr(state, "image_engine", None):
+                img_id = getattr(state, "loaded_image_model_id", None) or getattr(state.image_engine, "model_id", None) or getattr(state.image_engine, "model_name", None) or "loaded"
+                _add_model("img", img_id)
+            if getattr(state, "video_engine", None):
+                vid_id = getattr(state, "loaded_video_model_id", None) or getattr(state.video_engine, "model_id", None) or "loaded"
+                _add_model("vid", vid_id)
+            if getattr(state, "three_d_engine", None):
+                td_id = getattr(state, "loaded_3d_model_id", None) or getattr(state.three_d_engine, "model_id", None) or getattr(state.three_d_engine, "model_name", None) or "loaded"
+                _add_model("3d", td_id)
             if getattr(state, "stt_engine", None) and getattr(state, "loaded_stt_model_id", None):
-                m_name = state.loaded_stt_model_id.split("/")[-1]
-                active_models.append(f"stt:{m_name}")
+                _add_model("stt", state.loaded_stt_model_id)
             if getattr(state, "tts_engine", None) and getattr(state, "loaded_tts_model_id", None):
-                m_name = state.loaded_tts_model_id.split("/")[-1]
-                active_models.append(f"tts:{m_name}")
+                _add_model("tts", state.loaded_tts_model_id)
         except Exception:
             active_models = []
     else:
@@ -219,6 +236,8 @@ def estimate_required_memory_gb(modality: str, model_id: Optional[str] = None) -
             return 28.0
         return 10.0
     if modality == "3d":
+        if "flito" in lower:
+            return 8.0
         return 16.0
     if modality == "image":
         if "9b" in lower or "qwen-image" in lower:
@@ -365,11 +384,12 @@ def _build_model_entry(repo_id: str, model_dir: Path, source: str = "hf_cache") 
         return None
     file_names = {f.name for f in files}
 
-    if not files or len(files) <= 1:
+    lower_id = repo_id.lower()
+    is_flito_repo = "flito" in lower_id
+    if not files or (len(files) <= 1 and not is_flito_repo):
         return None
 
     # Skip sub-components / LoRA-only packs that aren't standalone models
-    lower_id = repo_id.lower()
     if "lora" in lower_id and "config.json" not in file_names:
         return None
     if "decoder" in lower_id or ("encoder" in lower_id and not any(k in file_names for k in ("text_encoder", "transformer", "config.json"))):
@@ -391,8 +411,9 @@ def _build_model_entry(repo_id: str, model_dir: Path, source: str = "hf_cache") 
     if model_type.lower() in skip_archs or arch.lower() in skip_archs:
         return None
 
-    has_weights = any(f.suffix in (".safetensors", ".npz") for f in files) or any(
-        sub.is_dir() and any(sf.suffix in (".safetensors", ".npz") and not sf.name.startswith("._") for sf in sub.iterdir())
+    weight_exts = (".safetensors", ".npz", ".ckpt") if is_flito_repo else (".safetensors", ".npz")
+    has_weights = any(f.suffix in weight_exts for f in files) or any(
+        sub.is_dir() and any(sf.suffix in weight_exts and not sf.name.startswith("._") for sf in sub.iterdir())
         for sub in files if sub.is_dir()
     )
     if not has_weights:
@@ -414,7 +435,7 @@ def _build_model_entry(repo_id: str, model_dir: Path, source: str = "hf_cache") 
         not is_dedicated_audio
         and not is_video
         and (
-            any(k in lower_id for k in ("3d", "hunyuan3d", "hy3d", "shap-e", "triposr", "point-e"))
+            any(k in lower_id for k in ("3d", "hunyuan3d", "hy3d", "flito", "shap-e", "triposr", "point-e"))
             or "3d" in model_type.lower()
             or "3d" in arch.lower()
         )
@@ -513,6 +534,33 @@ def get_cached_models() -> List[Dict[str, Any]]:
                         pass
         except Exception as e:
             logger.warning(f"Could not scan Hugging Face cache directory: {e}")
+
+    # 1b. Register explicit TPM_LTX_MODEL_DIR flat directory if configured (e.g. local ltx-2.5-mlx-q4)
+    ltx_env = os.environ.get("TPM_LTX_MODEL_DIR", "").strip()
+    if ltx_env:
+        try:
+            ltx_dir = Path(ltx_env).expanduser()
+            if ltx_dir.is_dir():
+                lower_name = ltx_dir.name.lower()
+                if "2.5" in lower_name:
+                    canonical_id = "dgrauet/ltx-2.5-mlx-q4"
+                elif "2.3" in lower_name:
+                    canonical_id = "gajesh/LTX-2.3-mlx-q4"
+                else:
+                    canonical_id = f"local/{ltx_dir.name}"
+                try:
+                    real_ltx = ltx_dir.resolve()
+                except Exception:
+                    real_ltx = ltx_dir
+                if canonical_id not in seen_ids and real_ltx not in seen_real_paths:
+                    entry = _build_model_entry(canonical_id, ltx_dir, source="local_env")
+                    if entry is not None:
+                        entry["is_video"] = True
+                        models.append(entry)
+                        seen_ids.add(canonical_id)
+                        seen_real_paths.add(real_ltx)
+        except Exception as e:
+            logger.warning(f"Could not inspect TPM_LTX_MODEL_DIR '{ltx_env}': {e}")
 
     # 2. Scan extra external model directories (e.g. /Volumes/MySSD/Models)
     for extra_dir in get_extra_models_dirs():

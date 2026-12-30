@@ -6,8 +6,18 @@
 
 import { initTheme } from "./theme.js";
 import { escapeHtml, formatMessageHtml, toggleThought } from "./markdown.js";
-import { initLightbox, openImageLightbox, closeImageLightbox, copyImageLink, handleUnsupportedModify, open3DLightbox, close3DLightbox } from "./lightbox.js";
-import { fetchModelsApi, loadModelApi, unloadModelsApi, uploadImageApi, generateImageApi, generate3DApi, generateVideoApi, getVideoTaskApi, generateDirectorSceneApi, getDirectorTaskApi, streamChatCompletion } from "./api.js";
+import { mountSplatViewer, disposeSplatViewer, pauseAllSplatViewers, resumeAllSplatViewers, disposeAllSplatViewers } from "./splat_viewer.js?v=0.4.2";
+import { initLightbox, openImageLightbox, closeImageLightbox, copyImageLink, handleUnsupportedModify, open3DLightbox, close3DLightbox } from "./lightbox.js?v=0.4.2";
+
+async function withSplatPause(fn) {
+    pauseAllSplatViewers();
+    try {
+        return await fn();
+    } finally {
+        resumeAllSplatViewers();
+    }
+}
+import { fetchModelsApi, loadModelApi, unloadModelsApi, uploadImageApi, generateImageApi, generate3DApi, generateVideoApi, getVideoTaskApi, generateDirectorSceneApi, getDirectorTaskApi, planDirectorSceneApi, remixVideoApi, storyboardDirectorApi, chainDirectorApi, getChainedTaskApi, streamChatCompletion } from "./api.js";
 import {
     chatSessions,
     activeSessionId,
@@ -65,8 +75,45 @@ const directorStateBadge = document.getElementById("director-state-badge");
 const directorCinematographyGroup = document.getElementById("director-cinematography-group");
 const cameraMotionSelect = document.getElementById("camera-motion-select");
 const cameraFramingSelect = document.getElementById("camera-framing-select");
+const cameraAngleSelect = document.getElementById("camera-angle-select");
 const cameraLightingSelect = document.getElementById("camera-lighting-select");
 const cameraLensSelect = document.getElementById("camera-lens-select");
+const cameraStyleSelect = document.getElementById("camera-style-select");
+const cameraAudioMoodSelect = document.getElementById("camera-audio-mood-select");
+const directorEnhanceSelect = document.getElementById("director-enhance-select");
+const directorPlanBtn = document.getElementById("director-plan-btn");
+const directorStoryboardBtn = document.getElementById("director-storyboard-btn");
+const videoRemixModeSelect = document.getElementById("video-remix-mode-select");
+const inlineRemixModeSelect = document.getElementById("inline-remix-mode-select");
+
+if (videoRemixModeSelect && inlineRemixModeSelect) {
+    videoRemixModeSelect.addEventListener("change", () => {
+        inlineRemixModeSelect.value = videoRemixModeSelect.value;
+    });
+    inlineRemixModeSelect.addEventListener("change", () => {
+        videoRemixModeSelect.value = inlineRemixModeSelect.value;
+    });
+}
+
+const pendingDirectorPlans = new Map();
+const pendingStoryboards = new Map();
+
+function getDirectorCinematographyPayload() {
+    return {
+        camera_motion: cameraMotionSelect ? cameraMotionSelect.value : "auto",
+        shot_scale: cameraFramingSelect ? cameraFramingSelect.value : "auto",
+        camera_angle: cameraAngleSelect ? cameraAngleSelect.value : "auto",
+        lighting: cameraLightingSelect ? cameraLightingSelect.value : "auto",
+        lens: cameraLensSelect ? cameraLensSelect.value : "35mm_anamorphic",
+        speed: "normal",
+        visual_style: (cameraStyleSelect && cameraStyleSelect.value) ? cameraStyleSelect.value : null,
+        audio_mood: (cameraAudioMoodSelect && cameraAudioMoodSelect.value) ? cameraAudioMoodSelect.value : null,
+    };
+}
+
+function getDirectorEnhanceMode() {
+    return directorEnhanceSelect ? directorEnhanceSelect.value : "auto";
+}
 
 export const DEFAULT_INPUT_PLACEHOLDER = "Ask anything";
 
@@ -214,6 +261,7 @@ export function is3DModelName(name) {
     return lower.includes("3d") || 
            lower.includes("hunyuan3d") || 
            lower.includes("hy3d") || 
+           lower.includes("flito") ||
            lower.includes("shap-e") || 
            lower.includes("triposr") || 
            lower.includes("point-e");
@@ -423,10 +471,12 @@ export function handleModelSelectionChange() {
 
         const lowerSel = (selectedVal || "").toLowerCase();
         if (noticeEl) {
-            if (lowerSel.includes("phantom")) {
+            if (lowerSel.includes("ltx")) {
+                noticeEl.innerHTML = '🎬 <b>LTX-2.5 / 2.3 Distilled Q4 (MLX)</b>: Native 24fps video + synchronized audio (up to 1080p & 10s causal extend). Attach an image to remix.';
+            } else if (lowerSel.includes("phantom")) {
                 noticeEl.innerHTML = '🎬 <b>Phantom-Wan 1.3B (MLX 4-bit)</b>: Multi-subject Image-to-Video & Subject-to-Video. Reference-injected chained CFG.';
             } else if (lowerSel.includes("wan")) {
-                noticeEl.innerHTML = '🎥 <b>Wan2.1 T2V 1.3B (MLX 4-bit)</b>: FlowUniPC bidirectional video diffusion with TeaCache.';
+                noticeEl.innerHTML = '🎥 <b>Wan2.2 / Wan2.1 (MLX)</b>: FlowUniPC video diffusion. Attach an image to animate or remix.';
             } else {
                 noticeEl.innerHTML = '⚡ <b>FastFrames-S (MLX)</b>: Autoregressive 2-step causal video generation at 832×480 (16 fps). Constant unified memory.';
             }
@@ -640,12 +690,13 @@ export function updateReasoningBadge() {
  * @param {string} url
  * @param {string} displayName
  */
-export function attachReferenceImage(url, displayName = "Reference Image") {
+export function attachReferenceImage(url, displayName = "Reference Image", options = {}) {
     const modelLower = (activeModel || "").toLowerCase();
     const isEditImageModel = modelLower.includes("flux") || (modelLower.includes("qwen") && modelLower.includes("image")) || modelLower.includes("studio-image");
     const isVlm = !isImageModelName(activeModel) && (modelLower.includes("gemma") || modelLower.includes("qwen") || modelLower.includes("vl"));
+    const isVideo = isVideoModelName(activeModel) || Boolean(options && options.allowVideoRemix);
 
-    if (!isEditImageModel && !isVlm) {
+    if (!isEditImageModel && !isVlm && !isVideo) {
         handleUnsupportedModify();
         return;
     }
@@ -654,6 +705,14 @@ export function attachReferenceImage(url, displayName = "Reference Image") {
     attachedImageThumb.src = url;
     attachedImageName.textContent = displayName;
     attachedImageContainer.style.display = "inline-flex";
+    if (inlineRemixModeSelect) {
+        if (isVideo) {
+            if (videoRemixModeSelect) inlineRemixModeSelect.value = videoRemixModeSelect.value;
+            inlineRemixModeSelect.style.display = "inline-block";
+        } else {
+            inlineRemixModeSelect.style.display = "none";
+        }
+    }
     ensureInputPlaceholder();
     userInput.focus();
 }
@@ -665,6 +724,7 @@ export function clearAttachedReferenceImage() {
     attachedReferenceImageUrl = null;
     attachedImageContainer.style.display = "none";
     attachedImageThumb.src = "";
+    if (inlineRemixModeSelect) inlineRemixModeSelect.style.display = "none";
     ensureInputPlaceholder();
 }
 
@@ -704,6 +764,9 @@ export function buildImageCardHtml(item) {
                 <button type="button" class="img-action-btn" onclick="copyImageLink(this, '${item.url}')">
                     📋 Copy Link
                 </button>
+                <button type="button" class="img-action-btn" onclick="remixImageToVideo('${item.url}')" style="background: rgba(0, 180, 216, 0.15); border-color: rgba(0, 180, 216, 0.4); color: #7dd3fc;" title="Remix or animate this image into a video">
+                    🎬 Remix to Video
+                </button>
                 <button type="button" class="img-action-btn" onclick="convertTo3D('${item.url}')" style="background: rgba(138, 43, 226, 0.15); border-color: rgba(138, 43, 226, 0.4); color: #d8b4fe;" title="Convert 2D image into watertight 3D geometry">
                     🧊 Convert to 3D
                 </button>
@@ -718,35 +781,76 @@ export function buildImageCardHtml(item) {
 export function build3DCardHtml(item, metrics = {}) {
     const glbUrl = item.glb_url || "";
     const usdzUrl = item.usdz_url || "";
+    const plyUrl = item.ply_url || "";
+    const spzUrl = item.spz_url || "";
+    const splatUrl = spzUrl || plyUrl;
+    const hasSplat = Boolean(splatUrl);
+    const cardId = `card3d_${Math.random().toString(36).slice(2, 9)}`;
+
+    if (hasSplat) {
+        setTimeout(() => {
+            const el = document.getElementById(`splat-${cardId}`);
+            if (el) mountSplatViewer(el, splatUrl, { autoRotate: false });
+        }, 0);
+    }
+
     return `
-        <div class="model-3d-result-card">
+        <div class="model-3d-result-card" id="${cardId}">
+            ${hasSplat && glbUrl ? `
+            <div style="display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--card-bg-subtle);">
+                <button type="button" class="img-action-btn" id="tab-splat-${cardId}" onclick="switch3DCardView('${cardId}','splat','${splatUrl}')" style="background:rgba(0,180,216,0.18);border-color:rgba(0,180,216,0.5);color:#7dd3fc;">
+                    ✨ 3D Gaussians
+                </button>
+                <button type="button" class="img-action-btn" id="tab-glb-${cardId}" onclick="switch3DCardView('${cardId}','glb','${glbUrl}')">
+                    🧊 3D Mesh (GLB)
+                </button>
+            </div>` : ''}
             <div class="model-3d-canvas-wrapper">
-                <model-viewer src="${glbUrl}" ${usdzUrl ? `ios-src="${usdzUrl}"` : ''} alt="3D Geometry" auto-rotate camera-controls shadow-intensity="1.2" shadow-softness="0.8" tone-mapping="neutral" environment-image="neutral" exposure="1.0"></model-viewer>
+                ${hasSplat ? `<div id="splat-${cardId}" style="width:100%;height:320px;border-radius:10px;overflow:hidden;background:radial-gradient(circle at 50% 50%, rgba(35,42,54,0.9), rgba(12,14,18,0.98));"></div>` : ''}
+                ${glbUrl ? `<model-viewer id="mv-${cardId}" src="${glbUrl}" ${usdzUrl ? `ios-src="${usdzUrl}"` : ''} alt="3D Geometry" camera-controls shadow-intensity="1.2" shadow-softness="0.8" tone-mapping="neutral" environment-image="neutral" exposure="1.0" style="${hasSplat ? 'display:none;' : ''}"></model-viewer>` : ''}
             </div>
-            <div class="image-actions">
-                <button type="button" class="img-action-btn" onclick="open3DLightbox('${glbUrl}')">
+            <div class="image-actions" style="flex-wrap:wrap;">
+                <button type="button" class="img-action-btn" onclick="open3DLightbox('${hasSplat ? splatUrl : glbUrl}', '${hasSplat ? '✨ FLiTo 3D Gaussians' : '🧊 Watertight 3D Geometry'}', '${hasSplat ? 'splat' : 'glb'}')">
                     🔍 Fullscreen 3D
                 </button>
-                <a href="${glbUrl}" download="mesh.glb" class="img-action-btn">
-                    ⬇️ Download GLB
-                </a>
-                ${usdzUrl ? `
-                <a href="${usdzUrl}" download="mesh.usdz" class="img-action-btn">
-                    📱 AR QuickLook
-                </a>` : ''}
+                ${glbUrl ? `<a href="${glbUrl}" download="mesh.glb" class="img-action-btn">⬇️ GLB</a>` : ''}
+                ${spzUrl ? `<a href="${spzUrl}" download="splat.spz" class="img-action-btn">⬇️ SPZ</a>` : ''}
+                ${plyUrl ? `<a href="${plyUrl}" download="splat.ply" class="img-action-btn">⬇️ PLY</a>` : ''}
+                ${usdzUrl ? `<a href="${usdzUrl}" download="mesh.usdz" class="img-action-btn">📱 AR QuickLook</a>` : ''}
             </div>
         </div>
     `;
 }
 
+window.switch3DCardView = function(cardId, mode, url) {
+    const splatEl = document.getElementById(`splat-${cardId}`);
+    const mvEl = document.getElementById(`mv-${cardId}`);
+    const tabSplat = document.getElementById(`tab-splat-${cardId}`);
+    const tabGlb = document.getElementById(`tab-glb-${cardId}`);
+    if (mode === "splat" && splatEl) {
+        if (mvEl) mvEl.style.display = "none";
+        splatEl.style.display = "block";
+        mountSplatViewer(splatEl, url, { autoRotate: false });
+        if (tabSplat) { tabSplat.style.background = "rgba(0,180,216,0.18)"; tabSplat.style.color = "#7dd3fc"; }
+        if (tabGlb) { tabGlb.style.background = ""; tabGlb.style.color = ""; }
+    } else if (mvEl) {
+        if (splatEl) { disposeSplatViewer(splatEl); splatEl.style.display = "none"; }
+        mvEl.style.display = "block";
+        if (tabGlb) { tabGlb.style.background = "rgba(0,180,216,0.18)"; tabGlb.style.color = "#7dd3fc"; }
+        if (tabSplat) { tabSplat.style.background = ""; tabSplat.style.color = ""; }
+    }
+};
+
 /**
  * Builds HTML for 3D generation telemetry bar.
  */
 export function build3DMetricsHtml(metrics = {}) {
+    const isFlito = (metrics.backend || "").toLowerCase().includes("flito");
+    const modelLabel = isFlito ? "FLiTo 1-Step (MLX)" : "Hunyuan3D 2.1 (MLX)";
     return `
         <div class="metric" data-tooltip="Model used for 3D Geometry generation">
-            <span class="metric-icon">🧊</span>
-            <span class="metric-val" style="color: var(--primary);">Hunyuan3D 2.1 (MLX)</span>
+            <span class="metric-icon">${isFlito ? '✨' : '🧊'}</span>
+            <span class="metric-val" style="color: var(--primary);">${modelLabel}</span>
         </div>
         ${metrics.generation_time_s !== undefined ? `
         <div class="metric" data-tooltip="Total 3D Generation Latency">
@@ -754,13 +858,19 @@ export function build3DMetricsHtml(metrics = {}) {
             <span>Latency:</span>
             <span class="metric-val">${metrics.generation_time_s}s</span>
         </div>` : ''}
-        ${metrics.faces !== undefined ? `
+        ${metrics.gaussian_count ? `
+        <div class="metric" data-tooltip="3D Gaussian Splat Count">
+            <span class="metric-icon">✨</span>
+            <span>Gaussians:</span>
+            <span class="metric-val">${metrics.gaussian_count.toLocaleString()}</span>
+        </div>` : ''}
+        ${metrics.faces ? `
         <div class="metric" data-tooltip="Polygon Face Count">
             <span class="metric-icon">🔺</span>
             <span>Faces:</span>
             <span class="metric-val">${metrics.faces.toLocaleString()}</span>
         </div>` : ''}
-        ${metrics.vertices !== undefined ? `
+        ${metrics.vertices ? `
         <div class="metric" data-tooltip="Polygon Vertex Count">
             <span class="metric-icon">📍</span>
             <span>Vertices:</span>
@@ -802,13 +912,28 @@ export function buildVideoCardHtml(item, metrics = {}) {
  */
 export function buildDirectorCardHtml(treatment = {}, anchorUrl = "", videoItem = {}, metrics = {}) {
     const videoUrl = videoItem.video_url || "";
+    const badges = [];
+    if (treatment.vision_grounded) {
+        badges.push('<span style="font-size: 10px; padding: 2px 7px; border-radius: 12px; background: rgba(16, 185, 129, 0.16); color: #34d399; font-weight: 600;">👁️ Vision Grounded</span>');
+    }
+    if (treatment.enhanced_by_llm) {
+        badges.push('<span style="font-size: 10px; padding: 2px 7px; border-radius: 12px; background: rgba(139, 92, 246, 0.18); color: #c4b5fd; font-weight: 600;">🧠 LLM Directed</span>');
+    }
+    if (!badges.length) {
+        badges.push('<span style="font-size: 10.5px; padding: 2px 8px; border-radius: 12px; background: rgba(0, 180, 216, 0.15); color: #00b4d8; font-weight: 600;">AI Director</span>');
+    }
+    const motionScriptHtml = treatment.motion_prompt ? `
+        <details style="margin-top: 6px; font-size: 11.5px;">
+            <summary style="cursor: pointer; color: var(--primary); font-weight: 600;">View Director Motion Script</summary>
+            <div style="margin-top: 4px; padding: 8px; border-radius: 6px; background: var(--bg-main); color: var(--text-secondary); white-space: pre-wrap;">${escapeHtml(treatment.motion_prompt)}</div>
+        </details>` : "";
     return `
         <div class="director-result-card" style="margin-top: 10px; max-width: 580px; border-radius: 14px; overflow: hidden; background: var(--surface); border: 1px solid var(--border);">
-            <div style="padding: 10px 14px; background: var(--card-bg-subtle); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between;">
+            <div style="padding: 10px 14px; background: var(--card-bg-subtle); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
                 <div style="font-weight: 600; font-size: 13px; color: var(--text-primary); display: flex; align-items: center; gap: 6px;">
                     <span>🎬</span><span>AI Video Director & Cinematographer</span>
                 </div>
-                <span style="font-size: 10.5px; padding: 2px 8px; border-radius: 12px; background: rgba(0, 180, 216, 0.15); color: #00b4d8; font-weight: 600;">2-Stage Cascade</span>
+                <div style="display: flex; gap: 6px; align-items: center;">${badges.join("")}</div>
             </div>
             <div style="padding: 10px 14px; font-size: 12px; color: var(--text-secondary); line-height: 1.5; border-bottom: 1px solid var(--border);">
                 <div style="margin-bottom: 4px;"><b style="color: var(--text-primary);">Concept:</b> ${escapeHtml(treatment.scene_concept || "Cinematic scene")}</div>
@@ -816,13 +941,14 @@ export function buildDirectorCardHtml(treatment = {}, anchorUrl = "", videoItem 
                     <div><b style="color: var(--text-primary);">Camera:</b> ${escapeHtml(treatment.camera_trajectory || "Dynamic")}</div>
                     <div><b style="color: var(--text-primary);">Optics:</b> ${escapeHtml(treatment.optical_framing || "35mm")}</div>
                     <div><b style="color: var(--text-primary);">Lighting:</b> ${escapeHtml(treatment.lighting_setup || "Natural")}</div>
-                    <div><b style="color: var(--text-primary);">Status:</b> Frame 0 Locked → Video Animated</div>
+                    <div><b style="color: var(--text-primary);">Soundscape:</b> ${escapeHtml(treatment.soundscape || "Auto / Native Audio")}</div>
                 </div>
+                ${motionScriptHtml}
             </div>
             <div style="display: flex; gap: 10px; padding: 12px 14px; background: var(--surface);">
                 ${anchorUrl ? `
                 <div style="flex: 1; min-width: 0;">
-                    <div style="font-size: 11px; font-weight: 600; margin-bottom: 4px; color: var(--text-secondary);">Stage 1: Anchor Keyframe</div>
+                    <div style="font-size: 11px; font-weight: 600; margin-bottom: 4px; color: var(--text-secondary);">Anchor / Source Frame</div>
                     <div style="aspect-ratio: 832/480; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: #000;">
                         <img src="${anchorUrl}" alt="Anchor Keyframe" style="width: 100%; height: 100%; object-fit: cover; cursor: pointer;" onclick="window.open('${anchorUrl}', '_blank')" />
                     </div>
@@ -843,14 +969,88 @@ export function buildDirectorCardHtml(treatment = {}, anchorUrl = "", videoItem 
     `;
 }
 
+export function buildDirectorPlanPreviewHtml(planId, treatment = {}, context = {}) {
+    const badges = [];
+    if (treatment.vision_grounded) {
+        badges.push('<span style="font-size: 10px; padding: 2px 7px; border-radius: 12px; background: rgba(16, 185, 129, 0.16); color: #34d399; font-weight: 600;">👁️ Vision Grounded</span>');
+    }
+    if (treatment.enhanced_by_llm) {
+        badges.push('<span style="font-size: 10px; padding: 2px 7px; border-radius: 12px; background: rgba(139, 92, 246, 0.18); color: #c4b5fd; font-weight: 600;">🧠 LLM Directed</span>');
+    } else {
+        badges.push('<span style="font-size: 10px; padding: 2px 7px; border-radius: 12px; background: rgba(0, 180, 216, 0.15); color: #00b4d8; font-weight: 600;">Cinematographer Prose</span>');
+    }
+    return `
+        <div class="director-plan-card" style="margin-top: 8px; max-width: 600px; border-radius: 14px; overflow: hidden; background: var(--surface); border: 1px solid var(--border);">
+            <div style="padding: 10px 14px; background: var(--card-bg-subtle); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                <div style="font-weight: 600; font-size: 13px; color: var(--text-primary);">📝 Director Treatment Preview (Editable)</div>
+                <div style="display: flex; gap: 6px;">${badges.join("")}</div>
+            </div>
+            <div style="padding: 12px 14px; font-size: 12px; color: var(--text-secondary);">
+                <div style="margin-bottom: 8px;"><b style="color: var(--text-primary);">Concept:</b> ${escapeHtml(treatment.scene_concept || "")}</div>
+                <label style="display: block; font-size: 11px; font-weight: 600; color: var(--text-primary); margin-bottom: 4px;">Motion & Audio Prompt (sent to ${escapeHtml(context.video_model || "video model")})</label>
+                <textarea id="plan-motion-${planId}" rows="5" style="width: 100%; box-sizing: border-box; font-size: 12px; padding: 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-main); color: var(--text-primary); resize: vertical;">${escapeHtml(treatment.motion_prompt || "")}</textarea>
+                ${!context.skip_anchor && !context.anchor_image_url ? `
+                <label style="display: block; font-size: 11px; font-weight: 600; color: var(--text-primary); margin: 8px 0 4px;">Stage 1 Anchor Keyframe Prompt</label>
+                <textarea id="plan-anchor-${planId}" rows="3" style="width: 100%; box-sizing: border-box; font-size: 12px; padding: 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-main); color: var(--text-primary); resize: vertical;">${escapeHtml(treatment.anchor_prompt || "")}</textarea>` : ""}
+                <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px;">
+                    <button type="button" class="img-action-btn" onclick="renderPlannedTreatment('${planId}')" style="background: rgba(0, 180, 216, 0.18); border-color: rgba(0, 180, 216, 0.5); color: #7dd3fc; font-weight: 600;">🎬 Render This Treatment</button>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+export function buildStoryboardPreviewHtml(sbId, sb = {}) {
+    const badge = sb.enhanced_by_llm
+        ? '<span style="font-size: 10px; padding: 2px 7px; border-radius: 12px; background: rgba(139, 92, 246, 0.18); color: #c4b5fd; font-weight: 600;">🧠 LLM Storyboard</span>'
+        : '<span style="font-size: 10px; padding: 2px 7px; border-radius: 12px; background: rgba(0, 180, 216, 0.15); color: #00b4d8; font-weight: 600;">Cinematic 3-Act Arc</span>';
+    const shotsHtml = (sb.shots || []).map((s, idx) => `
+        <div style="padding: 8px; margin-bottom: 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-main);">
+            <div style="font-size: 11px; font-weight: 600; color: var(--text-primary); margin-bottom: 4px;">
+                Shot ${idx + 1} · ${escapeHtml(s.shot_scale || "medium_shot")} · ${escapeHtml(s.camera_angle || "eye_level")} · ${escapeHtml(s.camera_motion || "static")} · ${s.duration_s || 5}s
+            </div>
+            <textarea id="sb-shot-${sbId}-${idx}" rows="3" style="width: 100%; box-sizing: border-box; font-size: 12px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text-primary); resize: vertical;">${escapeHtml(s.prompt || "")}</textarea>
+        </div>
+    `).join("");
+    return `
+        <div class="director-storyboard-card" style="margin-top: 8px; max-width: 620px; border-radius: 14px; overflow: hidden; background: var(--surface); border: 1px solid var(--border);">
+            <div style="padding: 10px 14px; background: var(--card-bg-subtle); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                <div style="font-weight: 600; font-size: 13px; color: var(--text-primary);">🎞️ Multi-Shot Storyboard (${(sb.shots || []).length} shots · ~${sb.total_duration_s || 15}s)</div>
+                ${badge}
+            </div>
+            <div style="padding: 12px 14px; font-size: 12px; color: var(--text-secondary);">
+                <div style="margin-bottom: 8px;"><b style="color: var(--text-primary);">Concept:</b> ${escapeHtml(sb.narrative_concept || "")}</div>
+                ${shotsHtml}
+                <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px;">
+                    <button type="button" class="img-action-btn" onclick="renderPlannedStoryboard('${sbId}')" style="background: rgba(0, 180, 216, 0.18); border-color: rgba(0, 180, 216, 0.5); color: #7dd3fc; font-weight: 600;">🎬 Render Chained Sequence</button>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+function formatVideoModelLabel(rawModel) {
+    const m = (rawModel || "").toLowerCase();
+    if (!m) return "Video (MLX)";
+    if (m.includes("ltx-2.5") || m.includes("ltx2.5")) return "LTX-2.5 (MLX)";
+    if (m.includes("ltx-2.3") || m.includes("ltx2.3")) return "LTX-2.3 (MLX)";
+    if (m.includes("ltx")) return "LTX-2 (MLX)";
+    if (m.includes("wan2.2") || m.includes("wan22")) return "Wan2.2 (MLX)";
+    if (m.includes("wan")) return "Wan (MLX)";
+    if (m.includes("fastframes")) return "FastFrames-S (MLX)";
+    const base = String(rawModel).split("/").pop();
+    return `${base} (MLX)`;
+}
+
 /**
  * Builds HTML for video generation telemetry bar.
  */
-export function buildVideoMetricsHtml(metrics = {}) {
+export function buildVideoMetricsHtml(metrics = {}, modelName = null) {
+    const modelLabel = formatVideoModelLabel(metrics.model || modelName);
     return `
         <div class="metric" data-tooltip="Model used for Video generation">
             <span class="metric-icon">🎬</span>
-            <span class="metric-val" style="color: var(--primary);">FastFrames-S (MLX)</span>
+            <span class="metric-val" style="color: var(--primary);">${escapeHtml(modelLabel)}</span>
         </div>
         ${metrics.generation_time_s !== undefined ? `
         <div class="metric" data-tooltip="Total Video Generation Latency">
@@ -886,12 +1086,34 @@ export function buildVideoMetricsHtml(metrics = {}) {
 }
 
 /**
- * Converts reference 2D image into a watertight 3D mesh.
+ * Selects the preferred 3D model: currently active/selected 3D model, otherwise
+ * prefers cached Apple FLiTo over Hunyuan3D-2.1.
+ */
+function resolvePreferred3DModel() {
+    if (is3DModelName(activeModel)) return activeModel;
+    if (active3DModel) return active3DModel;
+    if (modelSelect && modelSelect.options) {
+        let fallback3D = "";
+        for (const opt of modelSelect.options) {
+            const val = opt.value || "";
+            if (val.toLowerCase().includes("flito")) return val;
+            if (!fallback3D && is3DModelName(val)) fallback3D = val;
+        }
+        if (fallback3D) return fallback3D;
+    }
+    return "dgrauet/hunyuan3d-2.1-mlx";
+}
+
+/**
+ * Converts reference 2D image into a 3D asset (FLiTo Gaussians + SDF mesh, or Hunyuan3D mesh).
  * @param {string} imageUrl
  */
 export async function convertTo3D(imageUrl) {
     const session = getActiveSession();
     if (!session) return;
+
+    const chosen3DModel = resolvePreferred3DModel();
+    const isFlitoSelected = chosen3DModel.toLowerCase().includes("flito");
 
     // Append user action message
     const userMsg = {
@@ -906,9 +1128,11 @@ export async function convertTo3D(imageUrl) {
 
     const assistantMsg = {
         role: "assistant",
-        content: isPbr 
-            ? "Synthesizing watertight 3D geometry & multi-view PBR textures via Hunyuan3D 2.1 (~10m)..."
-            : "Synthesizing watertight 3D geometry via Hunyuan3D 2.1 (Fast Direct Bake)...",
+        content: isFlitoSelected
+            ? "Synthesizing 3D Gaussians & SDF mesh via Apple FLiTo (~15s)..."
+            : (isPbr
+                ? "Synthesizing watertight 3D geometry & multi-view PBR textures via Hunyuan3D 2.1 (~10m)..."
+                : "Synthesizing watertight 3D geometry via Hunyuan3D 2.1 (Fast Direct Bake)..."),
         is3D: true,
         loading: true,
         timestamp: Date.now()
@@ -924,24 +1148,27 @@ export async function convertTo3D(imageUrl) {
         const texRes = texResSelect ? parseInt(texResSelect.value) : 2048;
 
         const payload = {
-            model: (is3DModelName(activeModel) ? activeModel : null) || active3DModel || "dgrauet/hunyuan3d-2.1-mlx",
+            model: chosen3DModel,
             image: imageUrl,
-            steps: 30,
+            steps: isFlitoSelected ? null : 30,
             guidance_scale: 5.0,
-            octree_resolution: 256,
+            octree_resolution: isFlitoSelected ? 64 : 256,
             target_face_count: 35000,
             auto_remove_bg: true,
-            pbr_paint: isPbr,
+            pbr_paint: isFlitoSelected ? false : isPbr,
+            sdf_mesh: true,
             paint_resolution: paintRes || 512,
             texture_resolution: texRes || 2048,
-            export_formats: ["glb", "usdz"],
+            export_formats: isFlitoSelected ? ["glb", "ply", "spz", "usdz"] : ["glb", "usdz"],
         };
-        const resp = await generate3DApi(payload);
+        const resp = await withSplatPause(() => generate3DApi(payload));
         const item = resp.data && resp.data.length > 0 ? resp.data[0] : {};
         assistantMsg.loading = false;
         assistantMsg.model3DItem = item;
         assistantMsg.metrics = resp.tpm_metrics;
-        assistantMsg.content = `Generated watertight 3D asset (${resp.tpm_metrics.faces.toLocaleString()} faces, ${resp.tpm_metrics.vertices.toLocaleString()} vertices) in ${resp.tpm_metrics.generation_time_s}s.`;
+        assistantMsg.content = isFlitoSelected
+            ? `Generated FLiTo 3D asset (${(resp.tpm_metrics.gaussian_count || 0).toLocaleString()} Gaussians, ${(resp.tpm_metrics.faces || 0).toLocaleString()} mesh faces) in ${resp.tpm_metrics.generation_time_s}s.`
+            : `Generated watertight 3D asset (${resp.tpm_metrics.faces.toLocaleString()} faces, ${resp.tpm_metrics.vertices.toLocaleString()} vertices) in ${resp.tpm_metrics.generation_time_s}s.`;
     } catch (err) {
         assistantMsg.loading = false;
         assistantMsg.content = `❌ 3D Generation Error: ${err.message}`;
@@ -953,6 +1180,170 @@ export async function convertTo3D(imageUrl) {
 
 // Bind to window for HTML click handlers
 window.convertTo3D = convertTo3D;
+
+/**
+ * Attaches an existing image as the source for Image-to-Video remixing.
+ * Selects an LTX-2.5/video model in the dropdown if present, otherwise prefixes /remix.
+ * @param {string} imageUrl
+ */
+export function remixImageToVideo(imageUrl) {
+    attachReferenceImage(imageUrl, "Video Remix Source", { allowVideoRemix: true });
+    if (modelSelect && modelSelect.options) {
+        let chosen = "";
+        for (const opt of modelSelect.options) {
+            const val = (opt.value || "").toLowerCase();
+            if (val.includes("ltx-2.5") || val.includes("ltx2.5")) {
+                chosen = opt.value;
+                break;
+            }
+            if (!chosen && isVideoModelName(opt.value)) {
+                chosen = opt.value;
+            }
+        }
+        if (chosen && modelSelect.value !== chosen) {
+            modelSelect.value = chosen;
+            modelSelect.dispatchEvent(new Event("change"));
+        }
+    }
+    if (userInput && !userInput.value.trim().startsWith("/remix")) {
+        userInput.value = `/remix ${userInput.value}`.trimStart();
+    }
+    if (userInput) {
+        userInput.focus();
+    }
+}
+window.remixImageToVideo = remixImageToVideo;
+
+/**
+ * Renders a previewed & user-edited Director treatment directly (using custom_motion_prompt / custom_anchor_prompt).
+ * @param {string} planId
+ */
+export async function renderPlannedTreatment(planId) {
+    const entry = pendingDirectorPlans.get(planId);
+    if (!entry) return;
+    const motionEl = document.getElementById(`plan-motion-${planId}`);
+    const anchorEl = document.getElementById(`plan-anchor-${planId}`);
+    const editedMotion = motionEl ? motionEl.value.trim() : entry.treatment.motion_prompt;
+    const editedAnchor = anchorEl ? anchorEl.value.trim() : null;
+
+    const assistantMsgDiv = document.createElement("div");
+    assistantMsgDiv.className = "message assistant";
+    const contentDiv = document.createElement("div");
+    contentDiv.className = "message-body";
+    contentDiv.innerHTML = `<span class="typing-status-pill"><span>🎬</span><span id="plan-render-progress-${planId}">Rendering edited Director treatment...</span><span class="typing-status-dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></span></span>`;
+    const metricsDiv = document.createElement("div");
+    metricsDiv.className = "metrics-bar";
+    metricsDiv.style.display = "none";
+    assistantMsgDiv.appendChild(contentDiv);
+    assistantMsgDiv.appendChild(metricsDiv);
+    chatContainer.appendChild(assistantMsgDiv);
+    chatContainer.scrollTop = chatContainer.scrollHeight;
+
+    try {
+        const reqPayload = {
+            ...entry.payload,
+            custom_motion_prompt: editedMotion,
+            custom_anchor_prompt: editedAnchor,
+            async_mode: true,
+        };
+        const initResp = await generateDirectorSceneApi(reqPayload);
+        let taskStatus = initResp;
+        pauseAllSplatViewers();
+        try {
+            while (taskStatus.status === "processing" || taskStatus.status === "pending") {
+                await new Promise(r => setTimeout(r, 1500));
+                taskStatus = await getDirectorTaskApi(initResp.task_id);
+                const progEl = document.getElementById(`plan-render-progress-${planId}`);
+                if (progEl) {
+                    const pct = Math.round((taskStatus.progress || 0) * 100);
+                    progEl.textContent = `🎬 Director Render [${taskStatus.stage || "processing"}] (${pct}%)...`;
+                }
+            }
+        } finally {
+            resumeAllSplatViewers();
+        }
+        if (taskStatus.status === "failed") {
+            throw new Error(taskStatus.error || "Director scene render failed");
+        }
+        const metrics = taskStatus.tpm_metrics || {};
+        const summaryText = `AI Video Director rendered planned treatment (${metrics.total_frames || reqPayload.num_frames} frames) in ${metrics.generation_time_s || 0}s.`;
+        contentDiv.innerHTML = `<div style="margin-bottom: 8px; font-size: 13.5px; color: var(--text-secondary);">${escapeHtml(summaryText)}</div>` + buildDirectorCardHtml(taskStatus.director_treatment || entry.treatment, taskStatus.anchor_image_url, { video_url: taskStatus.video_url }, metrics);
+        metricsDiv.innerHTML = buildVideoMetricsHtml(metrics, taskStatus.model || reqPayload.video_model);
+        metricsDiv.style.display = "flex";
+    } catch (err) {
+        contentDiv.innerHTML = `<span style="color: var(--danger);">❌ Director Render Error: ${escapeHtml(err.message)}</span>`;
+    }
+}
+window.renderPlannedTreatment = renderPlannedTreatment;
+
+/**
+ * Renders a previewed & user-edited multi-shot Storyboard via POST /v1/video/director/chain?async=true.
+ * @param {string} sbId
+ */
+export async function renderPlannedStoryboard(sbId) {
+    const entry = pendingStoryboards.get(sbId);
+    if (!entry) return;
+    const sb = entry.storyboard;
+    const editedShots = (sb.shots || []).map((s, idx) => {
+        const ta = document.getElementById(`sb-shot-${sbId}-${idx}`);
+        return { ...s, prompt: ta ? ta.value.trim() : s.prompt };
+    });
+
+    const assistantMsgDiv = document.createElement("div");
+    assistantMsgDiv.className = "message assistant";
+    const contentDiv = document.createElement("div");
+    contentDiv.className = "message-body";
+    contentDiv.innerHTML = `<span class="typing-status-pill"><span>🎞️</span><span id="sb-render-progress-${sbId}">Rendering ${editedShots.length}-shot chained sequence...</span><span class="typing-status-dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></span></span>`;
+    assistantMsgDiv.appendChild(contentDiv);
+    chatContainer.appendChild(assistantMsgDiv);
+    chatContainer.scrollTop = chatContainer.scrollHeight;
+
+    try {
+        const chainPayload = {
+            narrative_concept: sb.narrative_concept,
+            style_prefix: sb.style_prefix || null,
+            characters: sb.characters || null,
+            shots: editedShots,
+            model: entry.model,
+            resolution: entry.resolution,
+            fps: entry.fps,
+            async_mode: true,
+        };
+        const initResp = await chainDirectorApi(chainPayload);
+        let taskStatus = initResp;
+        pauseAllSplatViewers();
+        try {
+            while (taskStatus.status === "processing" || taskStatus.status === "pending") {
+                await new Promise(r => setTimeout(r, 2000));
+                taskStatus = await getChainedTaskApi(initResp.task_id);
+                const progEl = document.getElementById(`sb-render-progress-${sbId}`);
+                if (progEl) {
+                    const pct = Math.round((taskStatus.progress || 0) * 100);
+                    progEl.textContent = `🎞️ Chained Storyboard (${pct}%)...`;
+                }
+            }
+        } finally {
+            resumeAllSplatViewers();
+        }
+        if (taskStatus.status === "failed") {
+            throw new Error(taskStatus.error || "Chained sequence failed");
+        }
+        const videoUrl = taskStatus.master_video_url || "";
+        contentDiv.innerHTML = `
+            <div style="margin-bottom: 8px; font-size: 13.5px; color: var(--text-secondary);">🎞️ Storyboard sequence completed (${editedShots.length} shots, ${taskStatus.total_duration_s || 0}s).</div>
+            <div style="max-width: 580px; border-radius: 12px; overflow: hidden; border: 1px solid var(--border); background: #000;">
+                <video src="${videoUrl}" controls autoplay loop playsinline style="width: 100%; display: block;"></video>
+            </div>
+            <div class="image-actions" style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px;">
+                <a href="${videoUrl}" target="_blank" class="img-action-btn">🎬 Popout Video</a>
+                <a href="${videoUrl}" download="storyboard_sequence.mp4" class="img-action-btn">⬇️ Download MP4</a>
+            </div>
+        `;
+    } catch (err) {
+        contentDiv.innerHTML = `<span style="color: var(--danger);">❌ Storyboard Render Error: ${escapeHtml(err.message)}</span>`;
+    }
+}
+window.renderPlannedStoryboard = renderPlannedStoryboard;
 
 /**
  * Builds HTML for image generation metrics bar.
@@ -1052,6 +1443,7 @@ export function buildChatMetricsHtml(metrics = {}, usage = {}) {
  */
 export function renderSessionMessages(sessionId) {
     if (!chatContainer) return;
+    disposeAllSplatViewers();
     chatContainer.innerHTML = "";
 
     const session = chatSessions.find(s => s.id === sessionId);
@@ -1131,7 +1523,7 @@ export function renderSessionMessages(sessionId) {
                 const metricsDiv = document.createElement("div");
                 metricsDiv.className = "metrics-bar";
                 if (msg.isVideo) {
-                    metricsDiv.innerHTML = buildVideoMetricsHtml(msg.metrics);
+                    metricsDiv.innerHTML = buildVideoMetricsHtml(msg.metrics, msg.videoModel || null);
                 } else if (msg.is3D) {
                     metricsDiv.innerHTML = build3DMetricsHtml(msg.metrics);
                 } else if (msg.isImageGen) {
@@ -1516,8 +1908,11 @@ export async function sendMessage() {
     userInput.disabled = true;
     sendBtn.disabled = true;
 
+    const isPlanCmd = userText.startsWith("/plan");
+    const isStoryboardCmd = userText.startsWith("/storyboard");
     const isDirectorCmd = userText.startsWith("/director") || userText.startsWith("/scene");
-    const isExplicitVideoCmd = userText.startsWith("/video") || userText.startsWith("/animate") || isDirectorCmd;
+    const isRemixCmd = userText.startsWith("/remix");
+    const isExplicitVideoCmd = userText.startsWith("/video") || userText.startsWith("/animate") || isDirectorCmd || isRemixCmd || isPlanCmd || isStoryboardCmd;
     const isCurrentVideoModel = isVideoModelName(activeModel) || (currentModelHeader.textContent && isVideoModelName(currentModelHeader.textContent));
     const routeToVideoEngine = isExplicitVideoCmd || isCurrentVideoModel;
 
@@ -1572,12 +1967,183 @@ export async function sendMessage() {
 
     if (routeToVideoEngine) {
         const isDirectorMode = (directorModeToggle && directorModeToggle.checked) || isDirectorCmd;
-        const videoPrompt = isExplicitVideoCmd 
-            ? userText.replace(/^\/(?:video|animate|director|scene)\s*/i, "").trim() 
+        const videoPrompt = isExplicitVideoCmd
+            ? userText.replace(/^\/(?:video|animate|director|scene|remix|plan|storyboard)\s*/i, "").trim()
             : userText.trim();
         const durationSelect = document.getElementById("video-duration-select");
-        const numFrames = durationSelect ? parseInt(durationSelect.value) : 81;
+        const resolutionSelect = document.getElementById("video-resolution-select");
+        const remixModeSelect = document.getElementById("video-remix-mode-select");
+        const numFrames = durationSelect ? parseInt(durationSelect.value) : 121;
+        const selectedResolution = resolutionSelect ? resolutionSelect.value : "720p";
+        const selectedRemixMode = (inlineRemixModeSelect && inlineRemixModeSelect.style.display !== "none" ? inlineRemixModeSelect.value : null)
+            || (remixModeSelect ? remixModeSelect.value : "auto");
         const totalLatent = Math.ceil((numFrames + 3) / 4);
+        const refImageForVideo = currentRefUrl;
+
+        // Interactive Director Plan Preview (/plan)
+        if (isPlanCmd) {
+            let chosenVideoModel = "dgrauet/ltx-2.5-mlx-q4";
+            const selVal = modelSelect.value;
+            if (selVal && isVideoModelName(selVal)) chosenVideoModel = selVal;
+            const isLtx = chosenVideoModel.toLowerCase().includes("ltx");
+            const resMap = { "360p": [640, 384], "720p": [1280, 704], "1080p": [1920, 1024] };
+            const [dirW, dirH] = resMap[selectedResolution] || [1280, 704];
+            loaderDiv.innerHTML = `<span class="typing-status-pill"><span>📝</span><span>AI Director drafting cinematic treatment...</span><span class="typing-status-dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></span></span>`;
+            try {
+                const planPayload = {
+                    scene_prompt: videoPrompt || "A cinematic shot at golden hour",
+                    cinematography: getDirectorCinematographyPayload(),
+                    video_model: chosenVideoModel,
+                    width: dirW,
+                    height: dirH,
+                    num_frames: numFrames,
+                    fps: isLtx ? 24 : 16,
+                    skip_anchor: isLtx && !refImageForVideo,
+                    native_audio: isLtx,
+                    anchor_image_url: refImageForVideo || null,
+                    remix_mode: selectedRemixMode,
+                    enhance_prompt: getDirectorEnhanceMode(),
+                };
+                const treatment = await planDirectorSceneApi(planPayload);
+                const planId = `plan_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+                pendingDirectorPlans.set(planId, { payload: planPayload, treatment });
+                contentDiv.innerHTML = buildDirectorPlanPreviewHtml(planId, treatment, planPayload);
+            } catch (err) {
+                contentDiv.innerHTML = `<span style="color: var(--danger);">❌ Director Plan Error: ${escapeHtml(err.message)}</span>`;
+            } finally {
+                userInput.disabled = false;
+                sendBtn.disabled = false;
+                ensureInputPlaceholder();
+                userInput.focus();
+            }
+            return;
+        }
+
+        // Interactive Multi-Shot Storyboard Preview (/storyboard)
+        if (isStoryboardCmd) {
+            let chosenVideoModel = "dgrauet/ltx-2.5-mlx-q4";
+            const selVal = modelSelect.value;
+            if (selVal && isVideoModelName(selVal)) chosenVideoModel = selVal;
+            const cinema = getDirectorCinematographyPayload();
+            loaderDiv.innerHTML = `<span class="typing-status-pill"><span>🎞️</span><span>AI Director authoring multi-shot storyboard...</span><span class="typing-status-dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></span></span>`;
+            try {
+                const sb = await storyboardDirectorApi({
+                    narrative_concept: videoPrompt || "A quiet coastal sunrise turning into an energetic voyage",
+                    num_shots: 3,
+                    total_duration_s: 15.0,
+                    style_prefix: cinema.visual_style || null,
+                    model: chosenVideoModel,
+                    audio_mood: cinema.audio_mood || null,
+                    enhance_prompt: getDirectorEnhanceMode(),
+                });
+                const sbId = `sb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+                pendingStoryboards.set(sbId, {
+                    storyboard: sb,
+                    model: chosenVideoModel,
+                    resolution: selectedResolution,
+                    fps: chosenVideoModel.toLowerCase().includes("ltx") ? 24 : 16,
+                });
+                contentDiv.innerHTML = buildStoryboardPreviewHtml(sbId, sb);
+            } catch (err) {
+                contentDiv.innerHTML = `<span style="color: var(--danger);">❌ Storyboard Error: ${escapeHtml(err.message)}</span>`;
+            } finally {
+                userInput.disabled = false;
+                sendBtn.disabled = false;
+                ensureInputPlaceholder();
+                userInput.focus();
+            }
+            return;
+        }
+
+        // Route Image-to-Video Remix whenever an image is attached (or /remix command is used with an image)
+        if (refImageForVideo) {
+            let chosenRemixModel = "dgrauet/ltx-2.5-mlx-q4";
+            const selVal = modelSelect.value;
+            if (selVal && isVideoModelName(selVal)) {
+                chosenRemixModel = selVal;
+            }
+            const isLtx = chosenRemixModel.toLowerCase().includes("ltx");
+            const effFps = isLtx ? 24 : 16;
+            const statusText = `🎬 Video Remix (${selectedRemixMode}): Preparing source image...`;
+            loaderDiv.innerHTML = `<span class="typing-status-pill"><span>🎬</span><span id="video-progress-text">${statusText}</span><span class="typing-status-dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></span></span>`;
+            clearAttachedReferenceImage();
+
+            try {
+                const remixPayload = {
+                    image_url: refImageForVideo,
+                    prompt: videoPrompt || "Animate this image with smooth cinematic camera motion",
+                    remix_mode: selectedRemixMode,
+                    model: chosenRemixModel,
+                    cinematography: getDirectorCinematographyPayload(),
+                    resolution: selectedResolution,
+                    num_frames: numFrames,
+                    fps: effFps,
+                    native_audio: isLtx,
+                    auto_aspect: true,
+                    enhance_prompt: getDirectorEnhanceMode(),
+                    async_mode: true
+                };
+
+                const initResp = await remixVideoApi(remixPayload);
+                const taskId = initResp.task_id;
+
+                let taskStatus = initResp;
+                pauseAllSplatViewers();
+                try {
+                    while (taskStatus.status === "processing" || taskStatus.status === "pending") {
+                        await new Promise(r => setTimeout(r, 1500));
+                        taskStatus = await getDirectorTaskApi(taskId);
+                        const progressTextEl = document.getElementById("video-progress-text");
+                        if (progressTextEl) {
+                            const pct = Math.round((taskStatus.progress || 0) * 100);
+                            progressTextEl.textContent = `🎬 Video Remix [${taskStatus.stage || 'processing'}] (${pct}%)...`;
+                        }
+                    }
+                } finally {
+                    resumeAllSplatViewers();
+                }
+
+                if (taskStatus.status === "failed") {
+                    throw new Error(taskStatus.error || "Video remix failed on backend");
+                }
+
+                const metrics = taskStatus.tpm_metrics || {};
+                const summaryText = `Video Remix (${selectedRemixMode}) completed (${metrics.total_frames || numFrames} frames, ${metrics.resolution || selectedResolution} @ ${effFps} fps) in ${metrics.generation_time_s || 0}s.`;
+                contentDiv.innerHTML = `<div style="margin-bottom: 8px; font-size: 13.5px; color: var(--text-secondary);">${escapeHtml(summaryText)}</div>` + buildDirectorCardHtml(taskStatus.director_treatment || {}, taskStatus.anchor_image_url || refImageForVideo, { video_url: taskStatus.video_url }, metrics);
+                metricsDiv.innerHTML = buildVideoMetricsHtml(metrics, taskStatus.model || chosenRemixModel);
+                metricsDiv.style.display = "flex";
+
+                session.messages.push({
+                    role: "assistant",
+                    content: summaryText,
+                    isVideo: true,
+                    videoModel: taskStatus.model || chosenRemixModel,
+                    videoItem: { video_url: taskStatus.video_url },
+                    directorTreatment: taskStatus.director_treatment,
+                    anchorImageUrl: taskStatus.anchor_image_url || refImageForVideo,
+                    metrics: metrics,
+                    timestamp: Date.now()
+                });
+                saveSessionsState();
+            } catch (err) {
+                contentDiv.innerHTML = `<span style="color: var(--danger);">❌ Video Remix Error: ${escapeHtml(err.message)}</span>`;
+            } finally {
+                userInput.disabled = false;
+                sendBtn.disabled = false;
+                ensureInputPlaceholder();
+                userInput.focus();
+            }
+            return;
+        }
+
+        if (isRemixCmd) {
+            contentDiv.innerHTML = `<span style="color: var(--danger);">⚠️ Please attach an image (or click "🎬 Remix to Video" on a generated image) to use <code>/remix</code>.</span>`;
+            userInput.disabled = false;
+            sendBtn.disabled = false;
+            ensureInputPlaceholder();
+            userInput.focus();
+            return;
+        }
 
         if (isDirectorMode) {
             let statusText = "🎬 AI Director: Analyzing scene & planning cinematography...";
@@ -1585,27 +2151,29 @@ export async function sendMessage() {
             clearAttachedReferenceImage();
 
             try {
-                const cinemaPayload = {
-                    camera_motion: cameraMotionSelect ? cameraMotionSelect.value : "orbit_360",
-                    shot_scale: cameraFramingSelect ? cameraFramingSelect.value : "medium_shot",
-                    lighting: cameraLightingSelect ? cameraLightingSelect.value : "golden_hour",
-                    lens: cameraLensSelect ? cameraLensSelect.value : "35mm_anamorphic",
-                    speed: "normal"
-                };
+                const cinemaPayload = getDirectorCinematographyPayload();
 
-                let chosenVideoModel = "mlx-community/Phantom-Wan-1.3B";
+                let chosenVideoModel = "dgrauet/ltx-2.5-mlx-q4";
                 const selVal = modelSelect.value;
                 if (selVal && isVideoModelName(selVal)) {
                     chosenVideoModel = selVal;
                 }
+                const isLtx = chosenVideoModel.toLowerCase().includes("ltx");
+
+                const resMap = { "360p": [640, 384], "720p": [1280, 704], "1080p": [1920, 1024] };
+                const [dirW, dirH] = resMap[selectedResolution] || [1280, 704];
 
                 const dirPayload = {
                     scene_prompt: videoPrompt || "A warrior powering up to golden aura energy",
                     cinematography: cinemaPayload,
-                    anchor_model: "flux2-klein-4b",
                     video_model: chosenVideoModel,
+                    width: dirW,
+                    height: dirH,
                     num_frames: numFrames,
-                    fps: 16,
+                    fps: isLtx ? 24 : 16,
+                    skip_anchor: isLtx,
+                    native_audio: isLtx,
+                    enhance_prompt: getDirectorEnhanceMode(),
                     async_mode: true
                 };
 
@@ -1613,14 +2181,19 @@ export async function sendMessage() {
                 const taskId = initResp.task_id;
 
                 let taskStatus = initResp;
-                while (taskStatus.status === "processing" || taskStatus.status === "pending") {
-                    await new Promise(r => setTimeout(r, 1500));
-                    taskStatus = await getDirectorTaskApi(taskId);
-                    const progressTextEl = document.getElementById("video-progress-text");
-                    if (progressTextEl) {
-                        const pct = Math.round((taskStatus.progress || 0) * 100);
-                        progressTextEl.textContent = `🎬 AI Director: [${taskStatus.stage || 'Synthesizing'}] (${pct}%)...`;
+                pauseAllSplatViewers();
+                try {
+                    while (taskStatus.status === "processing" || taskStatus.status === "pending") {
+                        await new Promise(r => setTimeout(r, 1500));
+                        taskStatus = await getDirectorTaskApi(taskId);
+                        const progressTextEl = document.getElementById("video-progress-text");
+                        if (progressTextEl) {
+                            const pct = Math.round((taskStatus.progress || 0) * 100);
+                            progressTextEl.textContent = `🎬 AI Director: [${taskStatus.stage || 'Synthesizing'}] (${pct}%)...`;
+                        }
                     }
+                } finally {
+                    resumeAllSplatViewers();
                 }
 
                 if (taskStatus.status === "failed") {
@@ -1630,13 +2203,14 @@ export async function sendMessage() {
                 const metrics = taskStatus.tpm_metrics || {};
                 const summaryText = `AI Video Director completed scene (${metrics.total_frames || numFrames} frames @ 16 fps) in ${metrics.generation_time_s || 0}s (${metrics.fps_generated || 0} fps).`;
                 contentDiv.innerHTML = `<div style="margin-bottom: 8px; font-size: 13.5px; color: var(--text-secondary);">${escapeHtml(summaryText)}</div>` + buildDirectorCardHtml(taskStatus.director_treatment || {}, taskStatus.anchor_image_url, { video_url: taskStatus.video_url }, metrics);
-                metricsDiv.innerHTML = buildVideoMetricsHtml(metrics);
+                metricsDiv.innerHTML = buildVideoMetricsHtml(metrics, taskStatus.model || chosenVideoModel);
                 metricsDiv.style.display = "flex";
 
                 session.messages.push({
                     role: "assistant",
                     content: summaryText,
                     isVideo: true,
+                    videoModel: taskStatus.model || chosenVideoModel,
                     videoItem: { video_url: taskStatus.video_url },
                     directorTreatment: taskStatus.director_treatment,
                     anchorImageUrl: taskStatus.anchor_image_url,
@@ -1667,11 +2241,13 @@ export async function sendMessage() {
         try {
             const presetSelect = document.getElementById("video-preset-select");
             const selectedPreset = presetSelect ? presetSelect.value : "fast";
+            const isLtx = chosenModel.toLowerCase().includes("ltx");
             const payload = {
                 model: chosenModel,
                 prompt: videoPrompt || "A scenic waterfall cascading into a crystal lake at sunrise",
+                resolution: selectedResolution,
                 num_frames: numFrames,
-                fps: 16,
+                fps: isLtx ? 24 : 16,
                 preset: selectedPreset,
                 async_mode: true,
             };
@@ -1680,14 +2256,19 @@ export async function sendMessage() {
 
             // Poll task status asynchronously to avoid browser socket timeouts
             let taskStatus = initResp;
-            while (taskStatus.status === "processing" || taskStatus.status === "pending") {
-                await new Promise(r => setTimeout(r, 1500));
-                taskStatus = await getVideoTaskApi(taskId);
-                const progressTextEl = document.getElementById("video-progress-text");
-                if (progressTextEl && taskStatus.current_frame !== undefined) {
-                    const pct = Math.round((taskStatus.progress || 0) * 100);
-                    progressTextEl.textContent = `Synthesizing video: frame ${taskStatus.current_frame} / ${taskStatus.total_frames || totalLatent} (${pct}%)...`;
+            pauseAllSplatViewers();
+            try {
+                while (taskStatus.status === "processing" || taskStatus.status === "pending") {
+                    await new Promise(r => setTimeout(r, 1500));
+                    taskStatus = await getVideoTaskApi(taskId);
+                    const progressTextEl = document.getElementById("video-progress-text");
+                    if (progressTextEl && taskStatus.current_frame !== undefined) {
+                        const pct = Math.round((taskStatus.progress || 0) * 100);
+                        progressTextEl.textContent = `Synthesizing video: frame ${taskStatus.current_frame} / ${taskStatus.total_frames || totalLatent} (${pct}%)...`;
+                    }
                 }
+            } finally {
+                resumeAllSplatViewers();
             }
 
             if (taskStatus.status === "failed") {
@@ -1699,13 +2280,14 @@ export async function sendMessage() {
 
             const summaryText = `Generated ${metrics.total_frames || numFrames} video frames (${metrics.resolution || '832x480'} @ 16 fps) in ${metrics.generation_time_s || 0}s (${metrics.fps_generated || 0} fps).`;
             contentDiv.innerHTML = `<div style="margin-bottom: 8px; font-size: 13.5px; color: var(--text-secondary);">${escapeHtml(summaryText)}</div>` + buildVideoCardHtml(item, metrics);
-            metricsDiv.innerHTML = buildVideoMetricsHtml(metrics);
+            metricsDiv.innerHTML = buildVideoMetricsHtml(metrics, taskStatus.model || chosenModel);
             metricsDiv.style.display = "flex";
 
             session.messages.push({
                 role: "assistant",
                 content: summaryText,
                 isVideo: true,
+                videoModel: taskStatus.model || chosenModel,
                 videoItem: item,
                 metrics: metrics,
                 timestamp: Date.now()
@@ -1725,9 +2307,13 @@ export async function sendMessage() {
         const threedPrompt = isExplicit3DCmd ? userText.slice(3).trim() : userText.trim();
         const qualitySelect = document.getElementById("threed-quality-select");
         const isPbr = qualitySelect ? (qualitySelect.value === "pbr") : false;
-        const statusText = isPbr 
-            ? "Synthesizing 3D mesh & multi-view PBR textures with MLX (~10m)..." 
-            : "Synthesizing watertight 3D geometry with MLX (Fast Direct Bake)...";
+        const chosen3DModel = resolvePreferred3DModel();
+        const isFlitoSelected = chosen3DModel.toLowerCase().includes("flito");
+        const statusText = isFlitoSelected
+            ? "Synthesizing 3D Gaussians & SDF mesh via Apple FLiTo (~15s)..."
+            : (isPbr 
+                ? "Synthesizing 3D mesh & multi-view PBR textures with MLX (~10m)..." 
+                : "Synthesizing watertight 3D geometry with MLX (Fast Direct Bake)...");
         loaderDiv.innerHTML = `<span class="typing-status-pill"><span>🧊</span><span>${statusText}</span><span class="typing-status-dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></span></span>`;
         const refImg = currentRefUrl;
         clearAttachedReferenceImage();
@@ -1739,23 +2325,26 @@ export async function sendMessage() {
             const texRes = texResSelect ? parseInt(texResSelect.value) : 2048;
 
             const payload = {
-                model: (is3DModelName(activeModel) ? activeModel : null) || active3DModel || "dgrauet/hunyuan3d-2.1-mlx",
+                model: chosen3DModel,
                 image: refImg || null,
                 prompt: threedPrompt || (refImg ? null : "A futuristic cybernetic helmet"),
-                steps: 30,
+                steps: isFlitoSelected ? null : 30,
                 guidance_scale: 5.0,
-                octree_resolution: 256,
+                octree_resolution: isFlitoSelected ? 64 : 256,
                 target_face_count: 35000,
                 auto_remove_bg: true,
-                pbr_paint: isPbr,
+                pbr_paint: isFlitoSelected ? false : isPbr,
+                sdf_mesh: true,
                 paint_resolution: paintRes || 512,
                 texture_resolution: texRes || 2048,
-                export_formats: ["glb", "usdz"],
+                export_formats: isFlitoSelected ? ["glb", "ply", "spz", "usdz"] : ["glb", "usdz"],
             };
-            const resp = await generate3DApi(payload);
+            const resp = await withSplatPause(() => generate3DApi(payload));
             const item = resp.data && resp.data.length > 0 ? resp.data[0] : {};
 
-            const summaryText = `Generated watertight 3D asset (${resp.tpm_metrics.faces.toLocaleString()} faces, ${resp.tpm_metrics.vertices.toLocaleString()} vertices) in ${resp.tpm_metrics.generation_time_s}s.`;
+            const summaryText = isFlitoSelected
+                ? `Generated FLiTo 3D asset (${(resp.tpm_metrics.gaussian_count || 0).toLocaleString()} Gaussians, ${(resp.tpm_metrics.faces || 0).toLocaleString()} mesh faces) in ${resp.tpm_metrics.generation_time_s}s.`
+                : `Generated watertight 3D asset (${resp.tpm_metrics.faces.toLocaleString()} faces, ${resp.tpm_metrics.vertices.toLocaleString()} vertices) in ${resp.tpm_metrics.generation_time_s}s.`;
             contentDiv.innerHTML = `<div style="margin-bottom: 8px; font-size: 13.5px; color: var(--text-secondary);">${escapeHtml(summaryText)}</div>` + build3DCardHtml(item, resp.tpm_metrics);
             metricsDiv.innerHTML = build3DMetricsHtml(resp.tpm_metrics);
             metricsDiv.style.display = "flex";
@@ -1825,7 +2414,7 @@ export async function sendMessage() {
                 imgPayload.guidance = 2.5;
             }
 
-            const imgData = await generateImageApi(imgPayload, isEdit);
+            const imgData = await withSplatPause(() => generateImageApi(imgPayload, isEdit));
             const item = imgData.data[0];
             const metrics = imgData.tpm_metrics || {};
 
@@ -2080,6 +2669,28 @@ function initEventListeners() {
             }
             if (directorCinematographyGroup) {
                 directorCinematographyGroup.style.display = isDir ? "block" : "none";
+            }
+        });
+    }
+
+    if (directorPlanBtn) {
+        directorPlanBtn.addEventListener("click", () => {
+            const cur = (userInput && userInput.value ? userInput.value.trim() : "");
+            const clean = cur.replace(/^\/(?:video|animate|director|scene|remix|plan|storyboard)\s*/i, "").trim();
+            if (userInput) {
+                userInput.value = `/plan ${clean || "A cinematic shot at golden hour"}`;
+                sendMessage();
+            }
+        });
+    }
+
+    if (directorStoryboardBtn) {
+        directorStoryboardBtn.addEventListener("click", () => {
+            const cur = (userInput && userInput.value ? userInput.value.trim() : "");
+            const clean = cur.replace(/^\/(?:video|animate|director|scene|remix|plan|storyboard)\s*/i, "").trim();
+            if (userInput) {
+                userInput.value = `/storyboard ${clean || "A lantern drifting down a misty river at dusk"}`;
+                sendMessage();
             }
         });
     }

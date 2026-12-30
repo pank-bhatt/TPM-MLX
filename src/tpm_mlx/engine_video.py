@@ -284,6 +284,26 @@ class MLXVideoEngine:
         if req.resolution and req.resolution.lower() in RESOLUTION_PRESETS:
             width, height = RESOLUTION_PRESETS[req.resolution.lower()]
 
+        # Resolve any user-supplied image references (/images/..., data URI, local path)
+        from tpm_mlx.diffusion_video.image_io import compute_auto_aspect_size, resolve_input_image_path
+
+        resolved_image_path: Optional[str] = None
+        if req.image_url:
+            img_p, _ = resolve_input_image_path(str(req.image_url))
+            resolved_image_path = str(img_p)
+
+        resolved_end_image_path: Optional[str] = None
+        if getattr(req, "end_image_url", None):
+            end_p, _ = resolve_input_image_path(str(req.end_image_url))
+            resolved_end_image_path = str(end_p)
+
+        if resolved_image_path and bool(getattr(req, "auto_aspect", True)):
+            div = 64 if is_ltx2_model(target_model) else 32
+            new_w, new_h = compute_auto_aspect_size(resolved_image_path, width, height, divisor=div)
+            if (new_w, new_h) != (width, height):
+                logger.info(f"auto_aspect: adjusted video size {width}x{height} -> {new_w}x{new_h} from input image.")
+                width, height = new_w, new_h
+
         preset_mode = (getattr(req, "preset", None) or "").strip().lower()
         is_fast_preset = preset_mode == "fast" or "4step" in (target_model or "").lower()
 
@@ -352,8 +372,10 @@ class MLXVideoEngine:
                 cfg_scale=float(req.guidance_scale) if req.guidance_scale is not None else 3.0,
                 fps=req.fps,
                 seed=req.seed,
-                image=req.image_url,
-                end_image=getattr(req, "end_image_url", None),
+                image=resolved_image_path,
+                end_image=resolved_end_image_path,
+                image_strength=float(getattr(req, "image_strength", 1.0)),
+                image_binding=str(getattr(req, "image_binding", "auto") or "auto"),
                 audio=bool(getattr(req, "audio", True)),
                 pipeline_mode=getattr(req, "pipeline_mode", "distilled") or "distilled",
                 lora_path=lora_path,
@@ -405,7 +427,7 @@ class MLXVideoEngine:
                 guide_scale=guidance_scale,
                 seed=req.seed,
                 profile=profile_mode,
-                image_path=req.image_url,
+                image_path=resolved_image_path,
                 loras=eff_loras,
                 loras_high=eff_loras_high,
                 loras_low=eff_loras_low,
@@ -419,10 +441,12 @@ class MLXVideoEngine:
             wan = self.wan_pipeline or Wan21Pipeline()
             # Reference image check
             ref_imgs = []
-            if req.image_url:
-                ref_imgs.append(req.image_url)
+            if resolved_image_path:
+                ref_imgs.append(resolved_image_path)
             if req.reference_images:
-                ref_imgs.extend(req.reference_images)
+                for ref in req.reference_images:
+                    rp, _ = resolve_input_image_path(str(ref))
+                    ref_imgs.append(str(rp))
 
             if ref_imgs:
                 logger.info(f"Executing Phantom-Wan Subject-to-Video generation with {len(ref_imgs)} reference(s)...")
@@ -476,6 +500,7 @@ class MLXVideoEngine:
             total_frames=total_out_frames,
             peak_memory_gb=round(peak_mem, 2),
             resolution=f"{out_width}x{out_height}",
+            model=target_model,
         )
         item = VideoItem(video_url=video_url)
 

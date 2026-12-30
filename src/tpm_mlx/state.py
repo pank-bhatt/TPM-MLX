@@ -255,7 +255,7 @@ def is_3d_repo(repo_id: Optional[str]) -> bool:
     if not repo_id:
         return False
     lower = repo_id.lower()
-    return any(k in lower for k in ("3d", "hunyuan3d", "hy3d", "shap-e", "triposr", "point-e"))
+    return any(k in lower for k in ("3d", "hunyuan3d", "hy3d", "flito", "shap-e", "triposr", "point-e"))
 
 
 def is_image_repo(repo_id: Optional[str]) -> bool:

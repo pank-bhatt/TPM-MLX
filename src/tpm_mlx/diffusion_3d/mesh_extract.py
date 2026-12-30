@@ -290,9 +290,10 @@ def export_mesh_files(
     parent = p.parent
     parent.mkdir(parents=True, exist_ok=True)
 
-    # Clean normals and orientation
+    # Clean normals and orientation (preserve pre-baked PBR textures or vertex colors such as FLiTo SDF meshes)
     mesh.fix_normals()
-    if getattr(getattr(mesh, "visual", None), "kind", "") != "texture":
+    visual_kind = getattr(getattr(mesh, "visual", None), "kind", "")
+    if visual_kind not in ("texture", "vertex"):
         try:
             textured_mesh = bake_mesh_uv_texture(mesh, reference_image=reference_image, texture_size=2048)
             mesh.vertices = textured_mesh.vertices

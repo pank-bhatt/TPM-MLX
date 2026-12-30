@@ -186,6 +186,8 @@ class LTX2Pipeline:
         seed: int,
         image: Optional[str],
         end_image: Optional[str],
+        image_strength: float = 1.0,
+        image_binding: str = "auto",
         audio: bool,
         pipeline_mode: str,
         lora_path: Optional[str],
@@ -196,7 +198,7 @@ class LTX2Pipeline:
         tile_overlap: int,
     ) -> Dict[str, Any]:
         """Executes LTX-2.3 / LTX-2.5 via `ltx_pipelines_mlx` with block streaming & cleanup."""
-        from ltx_pipelines_mlx.utils.args import ImageConditioningInput
+        from ltx_pipelines_mlx.utils.args import ImageConditioningInput, image_conditioning_input
 
         mode_clean = (pipeline_mode or "distilled").strip().lower()
         w, h, nf = align_ltx2_dimensions(width, height, num_frames, two_stage=True)
@@ -223,6 +225,8 @@ class LTX2Pipeline:
                     seed=seed,
                     image=image,
                     end_image=None,
+                    image_strength=image_strength,
+                    image_binding=image_binding,
                     audio=audio,
                     pipeline_mode=mode_clean,
                     lora_path=lora_path,
@@ -279,8 +283,19 @@ class LTX2Pipeline:
 
         gemma_id = self.text_encoder_repo or DEFAULT_LTX2_GEMMA_REPO
         images: List[Any] = []
+        binding_clean = (image_binding or "auto").strip().lower()
+        if binding_clean not in ("auto", "replace", "guide"):
+            binding_clean = "auto"
+        eff_strength = max(0.1, min(1.0, float(image_strength)))
         if image:
-            images.append(ImageConditioningInput.at(str(image), 0, 1.0))
+            images.append(
+                image_conditioning_input(
+                    str(image),
+                    0,
+                    eff_strength,
+                    binding_mode=binding_clean,
+                )
+            )
         if end_image:
             images.append(ImageConditioningInput.at(str(end_image), nf - 1, 1.0))
 
@@ -348,7 +363,8 @@ class LTX2Pipeline:
             logger.info(
                 f"Starting LTX-2.x ({self.backend}) synthesis: {w}x{h}, {nf} frames @ {fps}fps, "
                 f"mode={mode_clean}, steps={resolved_steps}, audio={audio}, low_ram={low_ram}, "
-                f"tiling={'on' if tile_cfg else 'off'}, i2v={bool(image)}, flf2v={bool(image and end_image)}"
+                f"tiling={'on' if tile_cfg else 'off'}, i2v={bool(image)} "
+                f"(binding={binding_clean}, strength={eff_strength:.2f}), flf2v={bool(image and end_image)}"
             )
 
             pipe.generate_and_save(**gen_kwargs)
@@ -478,6 +494,8 @@ class LTX2Pipeline:
         seed: Optional[int] = None,
         image: Optional[str] = None,
         end_image: Optional[str] = None,
+        image_strength: float = 1.0,
+        image_binding: str = "auto",
         audio: bool = True,
         pipeline_mode: str = "distilled",
         lora_path: Optional[str] = None,
@@ -490,6 +508,18 @@ class LTX2Pipeline:
         tile_overlap: int = 4,
     ) -> Dict[str, Any]:
         """Executes LTX-2 / LTX-2.3 / LTX-2.5 video (+ optional synchronized audio) generation."""
+        from tpm_mlx.diffusion_video.image_io import resolve_input_image_path
+
+        resolved_image: Optional[str] = None
+        if image:
+            resolved_p, _ = resolve_input_image_path(str(image))
+            resolved_image = str(resolved_p)
+
+        resolved_end_image: Optional[str] = None
+        if end_image:
+            resolved_end_p, _ = resolve_input_image_path(str(end_image))
+            resolved_end_image = str(resolved_end_p)
+
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         resolved_seed = seed if (seed is not None and seed >= 0) else 42
@@ -514,8 +544,10 @@ class LTX2Pipeline:
                 cfg_scale=cfg_scale,
                 fps=fps,
                 seed=resolved_seed,
-                image=image,
-                end_image=end_image,
+                image=resolved_image,
+                end_image=resolved_end_image,
+                image_strength=image_strength,
+                image_binding=image_binding,
                 audio=audio,
                 pipeline_mode=pipeline_mode,
                 lora_path=lora_path,
@@ -575,8 +607,8 @@ class LTX2Pipeline:
             "seed": int(resolved_seed),
             "fps": int(fps),
             "output_path": str(out_p),
-            "image": image,
-            "end_image": end_image,
+            "image": resolved_image,
+            "end_image": resolved_end_image,
             "audio": bool(audio),
             "tiling": tiling,
             "lora_path": lora_path,

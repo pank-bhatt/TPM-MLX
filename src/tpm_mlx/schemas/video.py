@@ -1,8 +1,8 @@
 """Pydantic schemas for Video Generation and AI Video Director endpoints."""
 
 import os
-from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from typing import Any, Dict, List, Literal, Optional, Union
+from pydantic import BaseModel, Field, model_validator
 
 
 class VideoGenerationRequest(BaseModel):
@@ -33,6 +33,20 @@ class VideoGenerationRequest(BaseModel):
     end_image_url: Optional[str] = Field(
         default=None,
         description="Optional ending keyframe path or URL for First-Last-Frame (FLF2V) conditioning",
+    )
+    image_strength: float = Field(
+        default=1.0,
+        ge=0.1,
+        le=1.0,
+        description="Conditioning strength for input reference image (1.0 = locked frame, 0.6–0.85 = looser remix)",
+    )
+    image_binding: Literal["auto", "replace", "guide"] = Field(
+        default="auto",
+        description="LTX-2.x frame-0 conditioning mode: 'auto'/'replace' locks frame 0, 'guide' allows looser style/scene remix",
+    )
+    auto_aspect: bool = Field(
+        default=True,
+        description="Automatically match output aspect ratio (portrait/landscape/square) to input image while preserving target pixel budget",
     )
     reference_images: Optional[List[str]] = Field(
         default=None,
@@ -150,6 +164,7 @@ class VideoMetrics(BaseModel):
     total_frames: int
     peak_memory_gb: float
     resolution: str = "832x480"
+    model: Optional[str] = Field(default=None, description="Video model identifier used for synthesis")
 
 
 class VideoItem(BaseModel):
@@ -258,23 +273,35 @@ class CinematographyConfig(BaseModel):
 
     camera_motion: Optional[str] = Field(
         default="static",
-        description="Camera movement ('static', 'pan_left', 'pan_right', 'tilt_up', 'tilt_down', 'dolly_in', 'dolly_out', 'orbit_360', 'tracking_shot', 'crane_down', 'handheld')",
+        description="Camera movement ('auto', 'static', 'pan_left', 'pan_right', 'tilt_up', 'tilt_down', 'dolly_in', 'dolly_out', 'orbit_360', 'tracking_shot', 'crane_down', 'handheld')",
     )
     shot_scale: Optional[str] = Field(
         default="medium_shot",
-        description="Framing scale ('extreme_wide_shot', 'wide_shot', 'medium_shot', 'close_up', 'extreme_close_up')",
+        description="Framing scale ('auto', 'extreme_wide_shot', 'wide_shot', 'medium_shot', 'close_up', 'extreme_close_up')",
     )
     lens: Optional[str] = Field(
         default="35mm_anamorphic",
-        description="Lens characteristics ('24mm_wide', '35mm_anamorphic', '50mm_prime', '85mm_portrait', 'macro')",
+        description="Lens characteristics ('auto', '24mm_wide', '35mm_anamorphic', '50mm_prime', '85mm_portrait', 'macro')",
     )
     lighting: Optional[str] = Field(
         default="cinematic_natural",
-        description="Atmospheric lighting archetype ('cinematic_natural', 'golden_hour', 'cyberpunk_neon', 'moody_noir', 'volumetric_god_rays', 'studio_high_key', 'dramatic_split', 'volumetric_rim')",
+        description="Atmospheric lighting archetype ('auto', 'cinematic_natural', 'golden_hour', 'cyberpunk_neon', 'moody_noir', 'volumetric_god_rays', 'studio_high_key', 'dramatic_split', 'volumetric_rim')",
     )
     speed: Optional[str] = Field(
         default="normal",
         description="Movement pacing ('slow_motion', 'normal', 'dynamic', 'fast_paced')",
+    )
+    camera_angle: Optional[str] = Field(
+        default="eye_level",
+        description="Camera viewpoint relative to subject ('auto', 'eye_level', 'front_facing', 'low_angle', 'high_angle', 'over_the_shoulder', 'side_view', 'top_down', 'dutch_angle')",
+    )
+    visual_style: Optional[str] = Field(
+        default=None,
+        description="Optional aesthetic style ('photorealistic', '35mm_film', 'ghibli_anime', 'noir_cinema', 'documentary', 'stop_motion', 'painterly', or custom style text)",
+    )
+    audio_mood: Optional[str] = Field(
+        default=None,
+        description="Optional soundscape/audio mood hint for LTX-2.x native audio ('natural_ambient', 'cinematic_score', 'intimate_quiet', 'dynamic_action', 'minimal_foley', or custom text)",
     )
 
 
@@ -288,6 +315,10 @@ class DirectorTreatment(BaseModel):
     optical_framing: str = Field(..., description="Selected framing and lens specification")
     lighting_setup: str = Field(..., description="Selected lighting and color tone setup")
     continuity_notes: Optional[str] = Field(default=None, description="Character and environment continuity markers")
+    soundscape: Optional[str] = Field(default=None, description="Soundscape and ambient audio direction for native audio models")
+    enhanced_by_llm: bool = Field(default=False, description="Whether this treatment was synthesized by an LLM/VLM Director")
+    vision_grounded: bool = Field(default=False, description="Whether a VLM inspected the anchor/source image to ground Frame 0")
+    director_model: Optional[str] = Field(default=None, description="LLM/VLM model ID used to synthesize this treatment, if any")
 
 
 class SceneDirectorRequest(BaseModel):
@@ -319,7 +350,25 @@ class SceneDirectorRequest(BaseModel):
     )
     anchor_image_url: Optional[str] = Field(
         default=None,
-        description="Optional existing image URL to bypass Stage 1 and animate directly",
+        description="Optional existing image URL, local path, or base64 data URI to animate or remix",
+    )
+    remix_mode: Literal["auto", "animate", "guide", "edit_then_animate"] = Field(
+        default="animate",
+        description="Image remix strategy when anchor_image_url is provided: 'auto' (smart: picks 'edit_then_animate' for backdrop/scene changes, else 'animate'), 'animate' (default, fastest, keeps original frame untouched), 'guide' (LTX keyframe guidance remix), or 'edit_then_animate' (Stage 1 image edit via Qwen-Image/FLUX + Stage 2 animation)",
+    )
+    image_strength: Optional[float] = Field(
+        default=None,
+        ge=0.1,
+        le=1.0,
+        description="Optional conditioning strength override (defaults to 1.0 for 'animate'/'edit_then_animate', 0.75 for 'guide')",
+    )
+    edit_prompt: Optional[str] = Field(
+        default=None,
+        description="Optional explicit Stage 1 image-edit instruction for remix_mode='edit_then_animate' (defaults to scene_prompt)",
+    )
+    auto_aspect: bool = Field(
+        default=True,
+        description="Auto-match output orientation/aspect ratio to supplied anchor image",
     )
     skip_anchor: bool = Field(
         default=False,
@@ -332,6 +381,22 @@ class SceneDirectorRequest(BaseModel):
     audio_config: Optional[AudioTrackConfig] = Field(
         default=None,
         description="Optional narration, SFX, or custom audio track orchestrated before or after video",
+    )
+    enhance_prompt: Union[bool, Literal["auto", "always", "never"]] = Field(
+        default="auto",
+        description="Director LLM/VLM prompt expansion mode: 'auto' (expand concise prompts when an LLM/VLM is available), True/'always', or False/'never' (deterministic prose only)",
+    )
+    director_model: Optional[str] = Field(
+        default=None,
+        description="Optional explicit local LLM/VLM model ID to load temporarily for Stage 0 direction if none is loaded (evicted before video stage)",
+    )
+    custom_motion_prompt: Optional[str] = Field(
+        default=None,
+        description="Optional pre-edited motion prompt (e.g. from /v1/video/director/plan) used directly in Stage 2 without re-expanding",
+    )
+    custom_anchor_prompt: Optional[str] = Field(
+        default=None,
+        description="Optional pre-edited Stage 1 anchor prompt (from /v1/video/director/plan)",
     )
 
 
@@ -353,8 +418,84 @@ class SceneDirectorResponse(BaseModel):
     error: Optional[str] = None
 
 
+class VideoRemixRequest(BaseModel):
+    """Request payload for JSON calls to POST /v1/video/remix."""
+
+    image_url: str = Field(
+        ...,
+        min_length=1,
+        description="Source image reference: '/images/...', local path, or base64 data URI",
+    )
+    prompt: str = Field(
+        ...,
+        min_length=1,
+        description="Remix and animation instructions for the supplied image",
+    )
+    remix_mode: Literal["auto", "animate", "guide", "edit_then_animate"] = Field(
+        default="animate",
+        description="'auto' (smart: edit if scene/backdrop changes, else animate), 'animate' (default, fastest, locks frame 0), 'guide' (LTX keyframe guidance remix), or 'edit_then_animate' (Stage 1 edit + Stage 2 animate)",
+    )
+    model: str = Field(
+        default="dgrauet/ltx-2.5-mlx-q4",
+        description="Target video model identifier",
+    )
+    anchor_model: Optional[str] = Field(
+        default_factory=lambda: os.environ.get("TPM_DEFAULT_ANCHOR_MODEL", "OsaurusAI/Qwen-Image-2.1-Turbo-mflux-4bit"),
+        description="Image editing model used when remix_mode='edit_then_animate'",
+    )
+    edit_prompt: Optional[str] = Field(
+        default=None,
+        description="Optional explicit Stage 1 image-edit instruction (defaults to prompt)",
+    )
+    cinematography: Optional[CinematographyConfig] = Field(
+        default_factory=CinematographyConfig,
+        description="Optional camera motion, framing, lens, and lighting configuration",
+    )
+    resolution: Optional[str] = Field(
+        default=None,
+        description="Optional resolution preset ('preview', '360p', '480p', '720p', '1080p', 'portrait', 'portrait_720p', 'square')",
+    )
+    width: int = Field(default=1280, description="Output video width")
+    height: int = Field(default=704, description="Output video height")
+    num_frames: int = Field(default=73, ge=5, le=481, description="Total frames (73=3s, 121=5s, 169=7s, 241=10s @ 24fps)")
+    fps: int = Field(default=24, ge=8, le=30, description="Playback frames per second")
+    image_strength: Optional[float] = Field(
+        default=None,
+        ge=0.1,
+        le=1.0,
+        description="Optional conditioning strength override",
+    )
+    auto_aspect: bool = Field(
+        default=True,
+        description="Automatically match output orientation/aspect ratio to the source image",
+    )
+    native_audio: bool = Field(
+        default=True,
+        description="Enable native synchronized audio when using LTX-2 / LTX-2.5",
+    )
+    audio_config: Optional[AudioTrackConfig] = Field(
+        default=None,
+        description="Optional narration, SFX, or custom audio track config",
+    )
+    steps: Optional[int] = Field(default=None, ge=1, le=100, description="Optional diffusion step override")
+    seed: Optional[int] = Field(default=None, description="Optional deterministic seed")
+    async_mode: bool = Field(default=False, description="Execute asynchronously and return 202 Accepted")
+    enhance_prompt: Union[bool, Literal["auto", "always", "never"]] = Field(
+        default="auto",
+        description="Vision-grounded LLM/VLM prompt expansion mode ('auto', True/'always', False/'never')",
+    )
+    director_model: Optional[str] = Field(
+        default=None,
+        description="Optional explicit VLM/LLM model ID for Stage 0 direction",
+    )
+    custom_motion_prompt: Optional[str] = Field(
+        default=None,
+        description="Optional pre-edited motion prompt (e.g. from /v1/video/director/plan)",
+    )
+
+
 # ---------------------------------------------------------------------------
-# Continuous Video Director Chaining Schemas (10–20+ Seconds)
+# Continuous Video Director Chaining & Storyboard Schemas (10–20+ Seconds)
 # ---------------------------------------------------------------------------
 
 class ChainedShot(BaseModel):
@@ -363,7 +504,9 @@ class ChainedShot(BaseModel):
     prompt: str = Field(..., description="Prompt description for this shot")
     camera_motion: Optional[str] = Field(default="static", description="Camera trajectory for this shot")
     shot_scale: Optional[str] = Field(default="medium_shot", description="Framing scale for this shot")
+    camera_angle: Optional[str] = Field(default="eye_level", description="Camera viewpoint relative to subject")
     lighting: Optional[str] = Field(default="cinematic_natural", description="Lighting setup for this shot")
+    soundscape: Optional[str] = Field(default=None, description="Optional soundscape/foley direction for this shot")
     duration_s: float = Field(default=5.0, ge=1.0, le=10.0, description="Target duration in seconds")
     transition_to_next: str = Field(default="cut", description="Transition into next shot ('cut', 'crossfade', 'whip_pan')")
     continuity_with_previous: bool = Field(
@@ -380,6 +523,35 @@ class ChainedShot(BaseModel):
     )
 
 
+class StoryboardRequest(BaseModel):
+    """Request payload for POST /v1/video/director/storyboard."""
+
+    narrative_concept: str = Field(..., min_length=1, description="High-level story idea to decompose into sequential shots")
+    num_shots: int = Field(default=3, ge=2, le=6, description="Number of sequential shots to plan (2-6)")
+    total_duration_s: float = Field(default=15.0, ge=4.0, le=60.0, description="Target combined sequence duration in seconds")
+    style_prefix: Optional[str] = Field(default=None, description="Optional shared visual style across all shots")
+    characters: Optional[Dict[str, str]] = Field(default=None, description="Optional initial cast sheet (name -> visual appearance)")
+    model: Optional[str] = Field(default="dgrauet/ltx-2.5-mlx-q4", description="Target video model for shot style formatting")
+    audio_mood: Optional[str] = Field(default=None, description="Optional overall soundscape/audio mood")
+    enhance_prompt: Union[bool, Literal["auto", "always", "never"]] = Field(
+        default="auto",
+        description="Use local LLM to author the storyboard ('auto', True/'always', False/'never' for deterministic arc)",
+    )
+    director_model: Optional[str] = Field(default=None, description="Optional explicit LLM model ID for storyboard generation")
+
+
+class StoryboardResponse(BaseModel):
+    """Response payload for POST /v1/video/director/storyboard."""
+
+    narrative_concept: str
+    style_prefix: Optional[str] = None
+    characters: Dict[str, str] = Field(default_factory=dict)
+    shots: List[ChainedShot]
+    total_duration_s: float
+    enhanced_by_llm: bool = False
+    director_model: Optional[str] = None
+
+
 class ChainedDirectorRequest(BaseModel):
     """Request payload for POST /v1/video/director/chain."""
 
@@ -392,7 +564,31 @@ class ChainedDirectorRequest(BaseModel):
         default=None,
         description="Optional cast sheet mapping character name -> visual descriptor injected into shots mentioning that character",
     )
-    shots: List[ChainedShot] = Field(..., min_length=2, max_length=10, description="List of sequential shots")
+    shots: Optional[List[ChainedShot]] = Field(
+        default=None,
+        max_length=10,
+        description="List of sequential shots (min 2 unless auto_storyboard=True)",
+    )
+    auto_storyboard: bool = Field(
+        default=False,
+        description="Automatically generate a multi-shot storyboard from narrative_concept when shots are omitted",
+    )
+    num_shots: int = Field(default=3, ge=2, le=6, description="Number of shots when auto_storyboard=True")
+    total_duration_s: float = Field(default=15.0, ge=4.0, le=60.0, description="Total duration when auto_storyboard=True")
+    enhance_prompt: Union[bool, Literal["auto", "always", "never"]] = Field(
+        default="auto",
+        description="LLM storyboard/prompt expansion mode ('auto', True/'always', False/'never')",
+    )
+    director_model: Optional[str] = Field(default=None, description="Optional explicit LLM model ID for auto_storyboard")
+
+    @model_validator(mode="after")
+    def _validate_shots_or_storyboard(self) -> "ChainedDirectorRequest":
+        if self.shots is None or len(self.shots) == 0:
+            if not self.auto_storyboard:
+                raise ValueError("Provide at least 2 shots, or set auto_storyboard=True to generate a storyboard automatically.")
+        elif len(self.shots) < 2:
+            raise ValueError("Chained sequence requires at least 2 shots.")
+        return self
     model: Optional[str] = Field(default="PocketAiHub/Wan2.2-T2V-A14B-MLX", description="Video model for synthesis")
     negative_prompt: Optional[str] = Field(
         default=None,

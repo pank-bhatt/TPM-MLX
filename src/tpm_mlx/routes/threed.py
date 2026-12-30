@@ -74,6 +74,7 @@ async def generate_3d(
         task_id = f"task_3d_{timestamp}_{uuid.uuid4().hex[:8]}"
         task_status = ThreeDTaskStatus(
             task_id=task_id,
+            model=req.model,
             status="processing",
             stage="queued",
             created=timestamp,

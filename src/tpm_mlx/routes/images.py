@@ -81,6 +81,11 @@ async def generate_images_endpoint(req: ImageGenerationApiRequest):
         raise HTTPException(status_code=503, detail="Image generation cancelled.")
     except Exception as e:
         logger.error(f"Image generation failed: {e}", exc_info=True)
+        try:
+            from tpm_mlx.utils import reclaim_metal_memory
+            reclaim_metal_memory()
+        except Exception:
+            pass
         raise HTTPException(status_code=500, detail=f"Image generation failed: {str(e)}")
 
     url = f"/images/{fname}"

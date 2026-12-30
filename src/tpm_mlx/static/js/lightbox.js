@@ -102,27 +102,47 @@ export function handleUnsupportedModify() {
     alert("Image modification (Image-to-Image editing) requires Qwen-Image-2.1 (e.g. OsaurusAI/Qwen-Image-2.1-Turbo-mflux-4bit) or FLUX.2 Klein (e.g. mlx-community/flux2-klein-9b-4bit). Please load one from the sidebar to edit images.");
 }
 
+import { mountSplatViewer, disposeSplatViewer, pauseAllSplatViewers, resumeAllSplatViewers } from "./splat_viewer.js?v=0.4.2";
+
 let model3dModalEl = null;
 let model3dBackdropEl = null;
 let model3dViewerEl = null;
+let model3dSplatEl = null;
 let model3dCaptionEl = null;
 let model3dDownloadBtnEl = null;
 let model3dCloseBtnEl = null;
 
-export function open3DLightbox(glbUrl, caption = "🧊 Watertight 3D Geometry") {
+export function open3DLightbox(assetUrl, caption = "🧊 Watertight 3D Geometry", mode = "glb") {
     if (!model3dModalEl) {
         model3dModalEl = document.getElementById("model-3d-modal");
         model3dBackdropEl = document.getElementById("model-3d-backdrop");
         model3dViewerEl = document.getElementById("model-3d-viewer");
+        model3dSplatEl = document.getElementById("model-3d-splat-container");
         model3dCaptionEl = document.getElementById("model-3d-caption");
         model3dDownloadBtnEl = document.getElementById("model-3d-download-btn");
         model3dCloseBtnEl = document.getElementById("model-3d-close-btn");
     }
-    if (!model3dModalEl || !model3dViewerEl) return;
+    if (!model3dModalEl) return;
 
-    model3dViewerEl.setAttribute("src", glbUrl);
+    const isSplat = mode === "splat" || (assetUrl && /\.(ply|spz)(\?|$)/i.test(assetUrl));
+    pauseAllSplatViewers();
+    if (isSplat && model3dSplatEl) {
+        if (model3dViewerEl) {
+            model3dViewerEl.style.display = "none";
+            model3dViewerEl.removeAttribute("src");
+        }
+        model3dSplatEl.style.display = "block";
+        mountSplatViewer(model3dSplatEl, assetUrl, { autoRotate: true, ignoreGlobalPause: true });
+    } else if (model3dViewerEl) {
+        if (model3dSplatEl) {
+            disposeSplatViewer(model3dSplatEl);
+            model3dSplatEl.style.display = "none";
+        }
+        model3dViewerEl.style.display = "block";
+        model3dViewerEl.setAttribute("src", assetUrl);
+    }
     if (model3dCaptionEl) model3dCaptionEl.textContent = caption;
-    if (model3dDownloadBtnEl) model3dDownloadBtnEl.href = glbUrl;
+    if (model3dDownloadBtnEl) model3dDownloadBtnEl.href = assetUrl;
 
     model3dModalEl.style.display = "flex";
     model3dModalEl.classList.add("active");
@@ -134,6 +154,7 @@ export function close3DLightbox() {
     if (!model3dModalEl) {
         model3dModalEl = document.getElementById("model-3d-modal");
         model3dViewerEl = document.getElementById("model-3d-viewer");
+        model3dSplatEl = document.getElementById("model-3d-splat-container");
     }
     if (!model3dModalEl) return;
     model3dModalEl.classList.remove("active");
@@ -143,6 +164,11 @@ export function close3DLightbox() {
     if (model3dViewerEl) {
         model3dViewerEl.removeAttribute("src");
     }
+    if (model3dSplatEl) {
+        disposeSplatViewer(model3dSplatEl);
+        model3dSplatEl.style.display = "none";
+    }
+    resumeAllSplatViewers();
 }
 
 /**

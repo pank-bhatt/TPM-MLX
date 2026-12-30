@@ -112,15 +112,24 @@ def _register_qwen_turbo_scheduler() -> None:
         import mflux.models.qwen21.variants.edit.qwen_image_21_edit as qwen_edit_mod
 
         class Qwen21TurboScheduler(BaseScheduler):
-            """Official 8-step distilled sigma schedule for Qwen-Image-2.1-Turbo."""
+            """Official 8-step distilled sigma schedule for Qwen-Image-2.1-Turbo (raw unshifted nodes)."""
             SIGMA_NODES = (1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568)
 
             def __init__(self, config):
                 self.config = config
-                self._sigmas = LinearScheduler.shift_sigmas(
-                    mx.array(list(self.SIGMA_NODES), dtype=mx.float32), config, use_terminal=False
-                )
-                self._timesteps = mx.arange(len(self.SIGMA_NODES), dtype=mx.float32)
+                steps = int(getattr(config, "num_inference_steps", len(self.SIGMA_NODES)) or len(self.SIGMA_NODES))
+                nodes = [*self.SIGMA_NODES, 0.0]
+                if steps == len(self.SIGMA_NODES):
+                    sigmas = nodes
+                else:
+                    import numpy as np
+                    sigmas = np.interp(
+                        np.linspace(0.0, len(self.SIGMA_NODES), steps + 1),
+                        np.arange(len(nodes)),
+                        nodes,
+                    ).tolist()
+                self._sigmas = mx.array(sigmas, dtype=mx.float32)
+                self._timesteps = mx.arange(steps, dtype=mx.float32)
 
             @property
             def sigmas(self) -> mx.array:
@@ -135,7 +144,6 @@ def _register_qwen_turbo_scheduler() -> None:
                 return latents + noise.astype(latents.dtype) * dt
 
         register_contrib(Qwen21TurboScheduler, "qwen_turbo")
-        register_contrib(Qwen21TurboScheduler, "Qwen21TurboScheduler")
 
         if "qwen_turbo" not in qwen_edit_mod.EDIT_SCHEDULERS:
             qwen_edit_mod.EDIT_SCHEDULERS = (*qwen_edit_mod.EDIT_SCHEDULERS, "qwen_turbo")
@@ -262,6 +270,7 @@ class MLXImageEngine:
 
     def _load_qwen21_model(self) -> None:
         """Loads Qwen-Image-2.1 via native mflux unified QwenImage21Edit backend."""
+        from mflux.models.common.config import ModelConfig
         from mflux.models.qwen21.variants.edit.qwen_image_21_edit import QwenImage21Edit
 
         logger.info(f"Loading Qwen-Image-2.1 model via mflux: '{self.model_id}'...")
@@ -270,7 +279,16 @@ class MLXImageEngine:
         # Pass quantize=4 if 4bit/q4 is in model_id and checkpoint isn't pre-quantized
         lower = self.model_id.lower()
         quantize = 4 if ("4bit" in lower or "q4" in lower) else (8 if ("8bit" in lower or "q8" in lower) else None)
-        self.qwen21_edit_model = QwenImage21Edit(model_path=self.model_id, quantize=quantize)
+        model_config = None
+        self._uses_native_turbo_config = False
+        if self.is_turbo and hasattr(ModelConfig, "qwen_image_21_turbo"):
+            model_config = ModelConfig.qwen_image_21_turbo()
+            self._uses_native_turbo_config = True
+        self.qwen21_edit_model = QwenImage21Edit(
+            model_path=self.model_id,
+            quantize=quantize,
+            model_config=model_config,
+        )
         self.qwen21_model = self.qwen21_edit_model
         self.model = self.qwen21_edit_model
         self.edit_model = self.qwen21_edit_model
@@ -538,7 +556,7 @@ class MLXImageEngine:
         effective_seed = seed if seed is not None else random.randint(0, 2**32 - 1)
 
         if self.is_turbo:
-            scheduler = "qwen_turbo"
+            scheduler = "linear" if getattr(self, "_uses_native_turbo_config", False) else "qwen_turbo"
             effective_steps = 8
         else:
             scheduler = "linear"
@@ -642,7 +660,7 @@ class MLXImageEngine:
         effective_seed = seed if seed is not None else random.randint(0, 2**32 - 1)
 
         if self.is_turbo:
-            scheduler = "qwen_turbo"
+            scheduler = "linear" if getattr(self, "_uses_native_turbo_config", False) else "qwen_turbo"
             effective_steps = 8
         else:
             scheduler = "linear"

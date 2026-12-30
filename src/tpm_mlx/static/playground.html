@@ -11,6 +11,16 @@
     <link rel="stylesheet" href="/static/css/style.css?v=0.3.4">
     <!-- Google Model Viewer for 3D Geometry and AR QuickLook -->
     <script type="module" src="https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js"></script>
+    <!-- Three.js + SparkJS for interactive 3D Gaussian Splat (.spz / .ply) viewing -->
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.178.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/",
+            "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@0.1.10/dist/spark.module.js"
+        }
+    }
+    </script>
 </head>
 <body>
 
@@ -62,6 +72,7 @@
         </div>
         <div class="lightbox-content" style="width: 100%; height: calc(100vh - 120px); display: flex; align-items: center; justify-content: center;">
             <model-viewer id="model-3d-viewer" src="" alt="3D Mesh" auto-rotate camera-controls shadow-intensity="1.2" shadow-softness="0.8" tone-mapping="neutral" environment-image="neutral" exposure="1.0" style="width: 88vw; height: 78vh; border-radius: 16px; background: radial-gradient(circle at 50% 50%, rgba(35, 42, 54, 0.9), rgba(12, 14, 18, 0.98));"></model-viewer>
+            <div id="model-3d-splat-container" style="display: none; width: 88vw; height: 78vh; border-radius: 16px; overflow: hidden; background: radial-gradient(circle at 50% 50%, rgba(35, 42, 54, 0.9), rgba(12, 14, 18, 0.98));"></div>
         </div>
     </div>
 
@@ -231,12 +242,25 @@
                 <option value="fast" selected>⚡ Fast 4-Step (LightX2V Distilled Q4)</option>
                 <option value="quality">🎬 Quality (10-Step Undistilled CFG)</option>
             </select>
+            <label for="video-resolution-select">Video Resolution</label>
+            <select id="video-resolution-select" style="margin-bottom: 10px;">
+                <option value="360p">⚡ Draft 384p (640×384 — Fast)</option>
+                <option value="720p" selected>🎬 HD 720p (1280×704 — Recommended)</option>
+                <option value="1080p">✨ Full HD 1080p (1920×1024 — Untiled)</option>
+            </select>
             <label for="video-duration-select">Video Duration & Frames</label>
-            <select id="video-duration-select">
-                <option value="49">🎬 3 Seconds (49 frames @ 16 fps — Rapid)</option>
-                <option value="81" selected>🎬 5 Seconds (81 frames @ 16 fps — Standard)</option>
-                <option value="160">🎬 10 Seconds (160 frames @ 16 fps — Extended)</option>
-                <option value="240">🎬 15 Seconds (240 frames @ 16 fps — Ultra Long)</option>
+            <select id="video-duration-select" style="margin-bottom: 10px;">
+                <option value="73">🎬 3 Seconds (73f @ 24fps / ~4.5s @ 16fps)</option>
+                <option value="121" selected>🎬 5 Seconds (121f @ 24fps — Sweet Spot)</option>
+                <option value="169">🎬 7 Seconds (169f @ 24fps — Auto-Extend)</option>
+                <option value="241">🎬 10 Seconds (241f @ 24fps — Auto-Extend)</option>
+            </select>
+            <label for="video-remix-mode-select">Image Remix Mode (when image attached)</label>
+            <select id="video-remix-mode-select">
+                <option value="auto" selected>✨ Auto (Smart — Edit if scene changes, else Animate)</option>
+                <option value="animate">🎬 Animate Image (Fast — keeps frame 0)</option>
+                <option value="guide">✨ Guided Remix (LTX style/motion remix)</option>
+                <option value="edit_then_animate">🪄 Edit + Animate (Qwen/FLUX edit → video)</option>
             </select>
         </div>
 
@@ -258,6 +282,7 @@
             <div class="control-group" style="margin-bottom: 8px;">
                 <label for="camera-motion-select" style="font-size: 11.5px;">Camera Trajectory</label>
                 <select id="camera-motion-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="auto" selected>✨ Auto (Director's Choice)</option>
                     <option value="static">Static (Tripod Focus)</option>
                     <option value="pan_left">Pan Left (Sweep)</option>
                     <option value="pan_right">Pan Right (Sweep)</option>
@@ -265,7 +290,7 @@
                     <option value="tilt_down">Tilt Down (Ground Descend)</option>
                     <option value="dolly_in">Dolly In (Push-In Dramatic)</option>
                     <option value="dolly_out">Dolly Out (Pull-Back)</option>
-                    <option value="orbit_360" selected>Orbit 360 (Revolution Around Subject)</option>
+                    <option value="orbit_360">Orbit 360 (Revolution Around Subject)</option>
                     <option value="tracking_shot">Tracking Shot (Parallel Motion)</option>
                     <option value="crane_down">Crane Down (High-Angle Sweep)</option>
                     <option value="handheld">Handheld (Organic Shakes)</option>
@@ -275,9 +300,10 @@
             <div class="control-group" style="margin-bottom: 8px;">
                 <label for="camera-framing-select" style="font-size: 11.5px;">Shot Framing & Scale</label>
                 <select id="camera-framing-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="auto" selected>✨ Auto (Director's Choice)</option>
                     <option value="extreme_wide_shot">Extreme Wide (Landscape)</option>
                     <option value="wide_shot">Wide Shot (Full Body)</option>
-                    <option value="medium_shot" selected>Medium Shot (Waist Up)</option>
+                    <option value="medium_shot">Medium Shot (Waist Up)</option>
                     <option value="close_up">Close-Up (Facial / Emotion)</option>
                     <option value="extreme_close_up">Extreme Macro (Micro Details)</option>
                 </select>
@@ -286,8 +312,9 @@
             <div class="control-group" style="margin-bottom: 8px;">
                 <label for="camera-lighting-select" style="font-size: 11.5px;">Atmospheric Lighting</label>
                 <select id="camera-lighting-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="auto" selected>✨ Auto (Director's Choice)</option>
                     <option value="cinematic_natural">Cinematic Natural</option>
-                    <option value="golden_hour" selected>Golden Hour (Amber Sunset)</option>
+                    <option value="golden_hour">Golden Hour (Amber Sunset)</option>
                     <option value="cyberpunk_neon">Cyberpunk Neon (Cyan/Magenta)</option>
                     <option value="moody_noir">Moody Noir (Dramatic Chiaroscuro)</option>
                     <option value="volumetric_god_rays">Volumetric God Rays (Haze)</option>
@@ -295,7 +322,22 @@
                 </select>
             </div>
 
-            <div class="control-group" style="margin-bottom: 0;">
+            <div class="control-group" style="margin-bottom: 8px;">
+                <label for="camera-angle-select" style="font-size: 11.5px;">Camera Angle / Viewpoint</label>
+                <select id="camera-angle-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="auto" selected>✨ Auto (Director's Choice)</option>
+                    <option value="eye_level">Eye-Level (Natural)</option>
+                    <option value="front_facing">Front-Facing</option>
+                    <option value="low_angle">Low Angle (Heroic Scale)</option>
+                    <option value="high_angle">High Angle</option>
+                    <option value="over_the_shoulder">Over-the-Shoulder</option>
+                    <option value="side_view">Side Profile</option>
+                    <option value="top_down">Top-Down (Bird's Eye)</option>
+                    <option value="dutch_angle">Dutch Angle (Tilted)</option>
+                </select>
+            </div>
+
+            <div class="control-group" style="margin-bottom: 8px;">
                 <label for="camera-lens-select" style="font-size: 11.5px;">Cinema Lens Optics</label>
                 <select id="camera-lens-select" style="font-size: 12px; padding: 6px 8px;">
                     <option value="24mm_wide">24mm Wide-Angle Prime</option>
@@ -304,6 +346,46 @@
                     <option value="85mm_portrait">85mm Telephoto Portrait</option>
                     <option value="macro">Macro Cinema Lens</option>
                 </select>
+            </div>
+
+            <div class="control-group" style="margin-bottom: 8px;">
+                <label for="camera-style-select" style="font-size: 11.5px;">Visual Style</label>
+                <select id="camera-style-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="" selected>Auto (From Prompt)</option>
+                    <option value="photorealistic">Photorealistic Cinema</option>
+                    <option value="35mm_film">35mm Celluloid Film</option>
+                    <option value="ghibli_anime">Ghibli-Inspired 2D Anime</option>
+                    <option value="noir_cinema">Neo-Noir Monochrome</option>
+                    <option value="documentary">Observational Documentary</option>
+                    <option value="stop_motion">Handcrafted Stop-Motion</option>
+                    <option value="painterly">Expressive Oil-Painted</option>
+                </select>
+            </div>
+
+            <div class="control-group" style="margin-bottom: 8px;">
+                <label for="camera-audio-mood-select" style="font-size: 11.5px;">Soundscape / Audio Mood</label>
+                <select id="camera-audio-mood-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="" selected>Auto (Natural Ambience)</option>
+                    <option value="natural_ambient">Natural Ambient + Foley</option>
+                    <option value="cinematic_score">Cinematic Score + Ambience</option>
+                    <option value="intimate_quiet">Intimate Quiet Room Tone</option>
+                    <option value="dynamic_action">Dynamic Action Sound Design</option>
+                    <option value="minimal_foley">Minimal Diegetic Foley</option>
+                </select>
+            </div>
+
+            <div class="control-group" style="margin-bottom: 10px;">
+                <label for="director-enhance-select" style="font-size: 11.5px;">Director Prompt Expansion</label>
+                <select id="director-enhance-select" style="font-size: 12px; padding: 6px 8px;">
+                    <option value="auto" selected>✨ Auto (Local VLM/LLM when available)</option>
+                    <option value="always">🧠 Always LLM/VLM Enhance</option>
+                    <option value="never">⚡ Deterministic Prose Only</option>
+                </select>
+            </div>
+
+            <div style="display: flex; gap: 6px;">
+                <button type="button" id="director-plan-btn" class="img-action-btn" style="flex: 1; justify-content: center; font-size: 11.5px; padding: 6px 8px;" title="Preview & edit the Director's expanded cinematic script before rendering">📝 Plan Shot</button>
+                <button type="button" id="director-storyboard-btn" class="img-action-btn" style="flex: 1; justify-content: center; font-size: 11.5px; padding: 6px 8px;" title="Generate an editable 3-shot storyboard from your prompt">🎞️ Storyboard</button>
             </div>
         </div>
 
@@ -403,6 +485,12 @@
                     <span class="attached-label">🖼️ Reference Image</span>
                     <span id="attached-image-name" class="attached-name">image.png</span>
                 </div>
+                <select id="inline-remix-mode-select" style="display: none; font-size: 11px; padding: 3px 6px; margin-left: 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-main); color: var(--text-primary);" title="Video Remix Mode">
+                    <option value="auto" selected>✨ Auto (Smart)</option>
+                    <option value="animate">🎬 Animate (frame 0)</option>
+                    <option value="guide">✨ Guided Remix</option>
+                    <option value="edit_then_animate">🪄 Edit + Animate</option>
+                </select>
                 <button type="button" class="attached-close-btn" onclick="clearAttachedReferenceImage()" title="Remove reference image">✕</button>
             </div>
             <div class="input-wrapper">
@@ -424,6 +512,6 @@
     </div>
 
     <!-- Main Module Script -->
-    <script type="module" src="/static/js/app.js?v=0.4.0"></script>
+    <script type="module" src="/static/js/app.js?v=0.4.3"></script>
 </body>
 </html>

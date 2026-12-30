@@ -191,6 +191,73 @@ export async function planDirectorSceneApi(payload) {
 }
 
 /**
+ * Remixes a user-supplied image with instructions into a video via POST /v1/video/remix?async=true.
+ * @param {object} payload
+ * @returns {Promise<any>}
+ */
+export async function remixVideoApi(payload) {
+    const resp = await fetch(`${API_URL}/v1/video/remix?async=true`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+    });
+    if (!resp.ok) {
+        const errObj = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
+        throw new Error(errObj.detail || "Video remix failed");
+    }
+    return await resp.json();
+}
+
+/**
+ * Generates an editable multi-shot storyboard via POST /v1/video/director/storyboard.
+ * @param {object} payload
+ * @returns {Promise<any>}
+ */
+export async function storyboardDirectorApi(payload) {
+    const resp = await fetch(`${API_URL}/v1/video/director/storyboard`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+    });
+    if (!resp.ok) {
+        const errObj = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
+        throw new Error(errObj.detail || "Storyboard generation failed");
+    }
+    return await resp.json();
+}
+
+/**
+ * Executes a multi-shot chained sequence via POST /v1/video/director/chain?async=true.
+ * @param {object} payload
+ * @returns {Promise<any>}
+ */
+export async function chainDirectorApi(payload) {
+    const resp = await fetch(`${API_URL}/v1/video/director/chain?async=true`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+    });
+    if (!resp.ok) {
+        const errObj = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
+        throw new Error(errObj.detail || "Chained sequence failed");
+    }
+    return await resp.json();
+}
+
+/**
+ * Polls status of an async chained sequence task.
+ * @param {string} taskId
+ * @returns {Promise<any>}
+ */
+export async function getChainedTaskApi(taskId) {
+    const resp = await fetch(`${API_URL}/v1/video/director/chain/${taskId}`);
+    if (!resp.ok) {
+        throw new Error(`Failed to fetch chained task: HTTP ${resp.status}`);
+    }
+    return await resp.json();
+}
+
+/**
  * Streams chat completion chunks via SSE reader.
  * @param {object} payload
  * @param {function(string): void} onDelta

@@ -8,11 +8,34 @@
 - **Pre-Allocated Static Key-Value (KV) Caching** (`PreAllocatedKVCache`) to eliminate GPU memory fragmentation.
 - **Live Streaming Reasoning Tag Normalizer** (`<think>` and `<|channel>thought`).
 - **Native Flow-Matching 2D Diffusion Engine** (**FLUX.2 Klein**, **Z-Image Turbo**, **Qwen-Image 2.1**, **Bonsai 4B**).
-- **Low-Memory Video Generation & AI Video Director v2** (**LTX-2.5 / LTX-2.3 Distilled Q4** up to **1080p** & **10s** causal continuation with **native synchronized audio**, **Wan2.2-14B Dual-Model MoE** with dynamic 4-step LightX2V LoRAs, **Wan2.1/Phantom**, **FastFrames-S**, multi-shot chaining & `ffmpeg xfade` transitions).
+- **Low-Memory Video Generation, Image-to-Video Remix & Creative VLM Director** (**LTX-2.5 / LTX-2.3 Distilled Q4** up to **1080p** & **10s** causal continuation with **native synchronized audio**, **Wan2.2-14B Dual-Model MoE** with dynamic 4-step LightX2V LoRAs, **Wan2.1/Phantom**, **FastFrames-S**, `POST /v1/video/remix` with smart `"auto"` mode, auto-loaded VLM Director, `/plan`, `/storyboard`, multi-shot chaining & `ffmpeg xfade` transitions).
 - **Native Audio Subsystem (STT / TTS / Multimodal Audio)** (**Whisper**, **Chatterbox**, **Kokoro**, and multimodal audio chat via `mlx-audio` / `mlx-vlm`).
-- **Native 3D Mesh & Texture Synthesis Subsystem** (**Hunyuan3D 2.1** with Fast UV Bake & Multi-View PBR Paint).
+- **Native 3D Gaussian Splat & Mesh Synthesis Subsystem** (**Apple FLiTo** 1-step 3DGS `.spz`/`.ply` + FlexiCubes `.glb` SDF meshes with on-demand SparkJS WebGL viewer, alongside **Hunyuan3D 2.1** Fast UV Bake & Multi-View PBR Paint).
 - **Daemon Process Naming & Safe Dynamic Memory Lifecycle** (`tpm ps`, `GET /v1/status`, idle eviction watchdog, and explicit `POST /v1/unload`).
 - **OpenAI-Compatible REST API + Local Embeddings + Interactive Glassmorphic Web Playground** on port `2505`.
+
+---
+
+## ✨ What's New
+
+### 1. 🧊 Native Apple FLiTo 1-Step Image-to-3D (MLX)
+* **Direct Apple Silicon MLX Port (`apple/FLiTo`):** Runs DINOv2 RGBA conditioning, 1-step iMeanFlow DiT, fine-tuned voxel decoder (`lito_new_ft_voxel.ckpt`), 3D Gaussian decoder (`.spz` / `.ply`), and cropped FlexiCubes vertex-colored SDF mesh decoder (`.glb`) in **~11–30s** and **~6–10 GB peak Metal RAM**.
+* **GPU-Safe SparkJS WebGL Viewer:** Inline chat cards render **on-demand** (zero idle 60 fps spin), pause automatically when off-screen (`IntersectionObserver`), in background tabs, or during MLX inference (`withSplatPause`), and auto-rotate only inside the Fullscreen 3D lightbox.
+* **Pseudo-RGBA & Uniform-Backdrop Cutout Fix:** Detects opaque noisy alpha channels (such as `mflux`/`Qwen-Image` RGBA outputs with alpha `172..255`) and falls back to border flood-fill segmentation on solid backdrops (e.g., space black `#000000` or studio white `#FFFFFF`) so objects stay cleanly isolated.
+* **License Note:** Adapted FLiTo inference code retains Apple's copyright header; `apple/FLiTo` model weights are licensed under **`apple-amlr`** (non-commercial research).
+
+![Apple FLiTo Planet Earth — SDF Mesh & 3D Gaussian Splats](benchmarks/3d/flito_earth_fixed_views.png)
+
+### 2. 🎬 Image-to-Video Remix & Creative VLM Video Director
+* **Image-to-Video Remix (`POST /v1/video/remix`):** Supports JSON and multipart image uploads with **`auto`** (smart mode: auto-selects `edit_then_animate` for backdrop/setting changes or `animate` for pure motion), **`animate`** (frame-0 locked, fastest), **`guide`** (soft LTX keyframe guidance), and **`edit_then_animate`** (Stage 1 image edit + Stage 2 animation), plus a synced inline selector in the chat composer.
+* **Auto-Loaded VLM Director & `"auto"` Cinematography:** When no text/VLM engine is resident, Stage 0 automatically loads `TPM_DIRECTOR_MODEL` or `TPM_STANDBY_MODEL` (e.g., `gemma-4-e4b-it-4bit`), grounds direction in the reference image with vision, picks shot scale/angle/camera motion/lighting automatically when set to **`Auto (Director's Choice)`**, and evicts cleanly before Stage 1/2.
+* **Interactive Planning & Catalog Fixes:** Added `/v1/video/director/plan` and `/v1/video/director/storyboard`, `TPM_LTX_MODEL_DIR` flat-directory discovery in `GET /v1/models`, and accurate video model/peak-Metal telemetry (`LTX-2.5 (MLX)`, real peak GB).
+
+### 3. 🎨 Qwen-Image-2.1-Turbo Unshifted Sigma Fix
+* Switched `OsaurusAI/Qwen-Image-2.1-Turbo-mflux-4bit` to `mflux`'s native `ModelConfig.qwen_image_21_turbo()` and raw unshifted 8-step sigma nodes `[1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0.0]`, eliminating double-shifted burlap/weave grain artifacts at identical generation speed.
+* Also added `reclaim_metal_memory()` cleanup on image generation errors and accurate `img:`/`vid:`/`3d:`/`llm:` process-title modality tags.
+
+![Qwen-Image-2.1-Turbo Double-Shift Grain Fix Comparison](benchmarks/image/images/qwen21_turbo_grain_fix_compare.png)
 
 ---
 
@@ -38,7 +61,7 @@
 * Filters reasoning by default (`--no-reasoning`) for immediate answers, or normalizes it for clean rendering in Web UIs and terminal clients.
 
 ### 5. 🎨 Native Apple Silicon Image Generation & Editing
-* **Flow Matching Diffusion Engine (`MLXImageEngine`):** Native generation on Apple Silicon powered by **FLUX.2 Klein (9B 4-bit / 4B)**, **Z-Image Turbo (8-bit)**, **Qwen-Image 2.1 (Turbo / Base)**, and 2-bit ternary **Bonsai 4B**.
+* **Flow Matching Diffusion Engine (`MLXImageEngine`):** Native generation on Apple Silicon powered by **FLUX.2 Klein (9B 4-bit / 4B)**, **Z-Image Turbo (8-bit)**, **Qwen-Image 2.1 (Turbo w/ native unshifted 8-step schedule / Base)**, and 2-bit ternary **Bonsai 4B**.
 * **OpenAI-Compatible `/v1/images/generations` & `/v1/images/edits`:** Text-to-image and instruction-based image editing with real-time isolated telemetry (`mx.reset_peak_memory()`).
 * **Canvas Resolution & Aspect Ratio Selector:** Direct UI presets for `1024x1024` (Native Studio HD), `16:9`, `9:16`, `4:3`, `3:4`, and draft `512x512` with automatic prompt resolution tag extraction.
 * **Direct Mode & Configurable AI Visual Director:** Toggle between local prompt distillation (cinematography enrichment) and zero-overhead Direct Mode (`auto_expand: false`, saving ~25% turnaround time).
@@ -48,12 +71,13 @@
 * **27B Intelligence in ~8.6 GB VRAM:** Full 27B-class reasoning, coding, and multimodal vision at **20.8 TPS** on consumer Macs.
 * **27B AI Visual Director:** Unlocks pairing a full 27-billion parameter multimodal director with FLUX.2 or Z-Image in under 30 GB total VRAM.
 
-### 7. 🧊 Native Apple Silicon 3D Mesh & Texture Synthesis (`Hunyuan3D 2.1`)
-* **Text-to-3D & Image-to-3D:** Native MLX port of Hunyuan3D 2.1 executing an 8-step Shape DiT + Shape VAE + Marching Cubes pipeline to extract high-fidelity watertight `.glb` geometry in **15–20 seconds**.
-* **Dual-Mode Texture Generation:**
+### 7. 🧊 Native Apple Silicon 3D Synthesis (`Apple FLiTo` & `Hunyuan3D 2.1`)
+* **Apple FLiTo (1-Step Image-to-3D, MLX):** Fast 1-step iMeanFlow DiT producing **3D Gaussian Splats** (`.spz` / `.ply`) and **FlexiCubes vertex-colored SDF meshes** (`.glb`) in **~11–30s** and **~6–10 GB peak Metal**, with an interactive on-demand **SparkJS WebGL** viewer + `<model-viewer>` switcher in the Web Playground. *(Model weights licensed under `apple-amlr`, non-commercial research.)*
+* **Hunyuan3D 2.1 (Text-to-3D & Image-to-3D):** Native MLX port executing Shape DiT + Shape VAE + Marching Cubes to extract watertight `.glb` geometry.
+* **Dual-Mode Texture Generation (Hunyuan3D):**
   * **⚡ Fast Preview (Direct UV Bake):** Direct orthographic UV projection and baking in **3–5 seconds** with **0 extra VRAM**, ideal for immediate asset previewing and iterative workflows.
   * **🎨 Multi-View PBR Paint:** 6-view generative diffusion painting with Albedo, Roughness, and Metallic texture maps for production-grade rendering.
-* **Interactive Web Canvas:** Three.js 3D viewport embedded in the Web Playground with orbit controls, wireframe toggles, and directional lighting.
+* **Interactive Web Canvas:** On-demand SparkJS Gaussian Splat viewer and `<model-viewer>` 3D viewport embedded in the Web Playground (auto-rotate in Fullscreen 3D, auto-paused during MLX inference).
 * **Strict Sequential Chaining:** Automatically evicts resident weights between 2D reference generation and 3D conditioning to operate safely within consumer Mac unified memory limits.
 
 ### 8. 🛡️ Dynamic Memory Lifecycle & Safe Idle Eviction Watchdog
@@ -65,7 +89,7 @@
 ### 9. 🎬 Native Video Generation & AI Video Director v2 (`LTX-2.5` & `Wan2.2-14B`)
 * **LTX-2.5 / LTX-2.3 Native MLX Engine (`ltx-pipelines-mlx`):** Runs 22B distilled two-stage synthesis with block streaming (`low_ram=True`) and **native synchronized AAC audio** — **`1m 41s` / `10.55 GB`** (`384p 2s`), **`9m 43s` / `29.13 GB`** (`720p 5s`), **`14m 34s` / `15.11 GB`** (untiled **`1080p 3s`**), and seamless **`10s @ 720p`** via causal latent continuation (`LTX2Pipeline.extend()`, `29.48 GB` peak, `0` swaps).
 * **Wan2.2-14B Dual-Model MoE Pipeline:** Sequential execution of `high_noise` and `low_noise` 14B experts with explicit Metal memory barriers, native `bf16` UMT5-XXL text encoding (`~11.96 GB`), chunked LoRA merging, and `256px / 24f` tiled VAE decoding (**`31.73 GB` peak RAM** vs `59.32 GB` unoptimized), plus `preset="fast"` LightX2V 4-step rank-64 LoRAs.
-* **AI Video Director v2:** Style-first prompt ordering, selective `characters` cast-sheet injection, `skip_anchor` direct T2V & `native_audio` support for LTX-2.5, optional before/after audio orchestration (TTS + Stable Audio 3 SFX), multi-shot chaining (`POST /v1/video/director/chain`), cooperative cancellation, and `ffmpeg xfade` transition previews.
+* **AI Video Director v2 & Image-to-Video Remix:** Auto-loaded standby VLM Stage 0 direction, `"auto"` Director's Choice cinematography, **`POST /v1/video/remix`** (JSON + multipart with smart `"auto"` / `animate` / `guide` / `edit_then_animate`), interactive **`/v1/video/director/plan`** & **`/storyboard`**, style-first prompt ordering, selective `characters` cast-sheet injection, `skip_anchor` direct T2V & `native_audio` support for LTX-2.5, optional before/after audio orchestration (TTS + Stable Audio 3 SFX), multi-shot chaining (`POST /v1/video/director/chain`), cooperative cancellation, and `ffmpeg xfade` transition previews.
 
 **LTX-2.5 — Alpine Train `1080p` (`1920×1024`, `3s @ 24fps`, Native Audio, `14m 34s`, `15.11 GB` peak Metal)** — [Download MP4](benchmarks/video/ltx25_alpine_1080p_3s.mp4)
 
@@ -226,20 +250,34 @@ curl -X POST http://localhost:2505/v1/images/generations \
   }'
 ```
 
-### `/v1/threed/generate` & `/v1/threed/tasks/{task_id}` (POST / GET)
-Generate 3D watertight `.glb` models from text prompts or 2D reference images:
+### `/v1/3d/generations` (POST)
+Generate 3D Gaussian Splats (`.spz` / `.ply`) and watertight `.glb` SDF meshes with **`apple/FLiTo`** or **`dgrauet/hunyuan3d-2.1-mlx`**:
 ```bash
-# Trigger text-to-3D generation (Fast Direct UV Bake mode):
-curl -X POST http://localhost:2505/v1/threed/generate \
+# Apple FLiTo 1-step Image-to-3D (returns .glb, .ply, .spz URLs):
+curl -X POST http://localhost:2505/v1/3d/generations \
   -H "Content-Type: application/json" \
   -d '{
-    "prompt": "A ceramic coffee mug with hand-painted floral motifs",
-    "pbr_paint": false,
-    "texture_resolution": 1024
+    "model": "apple/FLiTo",
+    "image": "/images/object.png",
+    "sdf_mesh": true,
+    "export_formats": ["glb", "ply", "spz"]
   }'
+```
 
-# Query task status and retrieve .glb output URL:
-curl http://localhost:2505/v1/threed/tasks/task_12345
+### `/v1/video/remix`, `/v1/video/director/plan` & `/v1/video/director/storyboard` (POST)
+Remix a reference image into video (JSON or multipart upload) or preview/edit treatments and multi-shot storyboards before rendering:
+```bash
+# Smart Image-to-Video Remix (auto-picks edit_then_animate for setting changes, animate otherwise):
+curl -X POST http://localhost:2505/v1/video/remix \
+  -H "Content-Type: application/json" \
+  -d '{
+    "image_url": "/images/dragon.png",
+    "prompt": "Make the dragon soar across a clear blue sky over alpine meadows",
+    "remix_mode": "auto",
+    "model": "dgrauet/ltx-2.5-mlx-q4",
+    "resolution": "720p",
+    "num_frames": 121
+  }'
 ```
 
 ### `/v1/embeddings` (POST)

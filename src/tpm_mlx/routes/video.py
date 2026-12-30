@@ -5,10 +5,16 @@ import logging
 import time
 import uuid
 from typing import Dict, List, Optional
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from tpm_mlx import state
+from tpm_mlx.diffusion_video.image_io import (
+    resolve_input_image_path,
+    save_uploaded_remix_image,
+)
+from tpm_mlx.engine_video import RESOLUTION_PRESETS
 from tpm_mlx.schemas.video import (
     AddAudioToVideoRequest,
     AddAudioToVideoResponse,
@@ -18,15 +24,20 @@ from tpm_mlx.schemas.video import (
     DirectorTreatment,
     SceneDirectorRequest,
     SceneDirectorResponse,
+    StoryboardRequest,
+    StoryboardResponse,
     TransitionPreviewRequest,
     TransitionPreviewResponse,
     VideoGenerationRequest,
     VideoGenerationResponse,
+    VideoRemixRequest,
     VideoTaskStatus,
 )
 from tpm_mlx.director_video import (
     SceneDirectorPipeline,
     distill_director_treatment,
+    generate_storyboard,
+    synthesize_director_treatment,
     SCENE_REGISTRY,
 )
 
@@ -179,6 +190,8 @@ async def generate_video(
     except (state.EngineBusyError, state.MemoryAdmissionError) as be:
         logger.warning(f"Video generation deferred: {be}")
         raise HTTPException(status_code=503, detail=str(be), headers={"Retry-After": "30"})
+    except FileNotFoundError as fnf:
+        raise HTTPException(status_code=404, detail=str(fnf))
     except ValueError as ve:
         logger.error(f"Video validation error: {ve}")
         raise HTTPException(status_code=422, detail=str(ve))
@@ -219,10 +232,34 @@ async def list_video_tasks() -> List[VideoTaskStatus]:
 
 @router.post("/director/plan", response_model=DirectorTreatment)
 async def plan_scene_director(req: SceneDirectorRequest) -> DirectorTreatment:
-    """Preview Director breakdown and cinematic prompts before generating."""
-    cinema = req.cinematography or CinematographyConfig()
+    """Preview AI Director breakdown and cinematic prompts (LLM/VLM-enhanced when available) before rendering."""
     parent_ctx = SCENE_REGISTRY.get(req.parent_shot_id) if req.parent_shot_id else None
-    return distill_director_treatment(req.scene_prompt, cinema, parent_ctx)
+    resolved_src = None
+    if req.anchor_image_url:
+        try:
+            resolved_src, _ = resolve_input_image_path(str(req.anchor_image_url))
+        except FileNotFoundError as fnf:
+            raise HTTPException(status_code=404, detail=str(fnf))
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+    return await synthesize_director_treatment(
+        req,
+        parent_shot_context=parent_ctx,
+        resolved_image_path=resolved_src,
+        evict_temp_llm=True,
+    )
+
+
+@router.post("/director/storyboard", response_model=StoryboardResponse)
+async def storyboard_director(req: StoryboardRequest) -> StoryboardResponse:
+    """Decomposes a high-level story concept into an editable multi-shot cinematic storyboard."""
+    try:
+        return await generate_storyboard(req, evict_temp_llm=True)
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
+    except Exception as exc:
+        logger.error(f"Director storyboard generation failed: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Storyboard generation failed: {exc}")
 
 
 def _precheck_async_director_admission(target_model: Optional[str]) -> None:
@@ -253,7 +290,15 @@ async def generate_director_scene(
         timestamp = int(time.time())
         shot_id = f"task_scene_{timestamp}_{uuid.uuid4().hex[:8]}"
         cinema = req.cinematography or CinematographyConfig()
-        treatment = distill_director_treatment(req.scene_prompt, cinema)
+        treatment = distill_director_treatment(
+            req.scene_prompt,
+            cinema,
+            SCENE_REGISTRY.get(req.parent_shot_id) if req.parent_shot_id else None,
+            target_model=req.video_model,
+            duration_s=float(req.num_frames) / max(int(req.fps or 16), 1),
+            native_audio=bool(getattr(req, "native_audio", True)),
+            is_i2v=bool(req.anchor_image_url),
+        )
 
         init_resp = SceneDirectorResponse(
             created=timestamp,
@@ -262,7 +307,9 @@ async def generate_director_scene(
             status="processing",
             stage="director_analysis",
             director_treatment=treatment,
-            anchor_image_url=req.anchor_image_url,
+            anchor_image_url=(
+                None if (req.anchor_image_url or "").strip().lower().startswith("data:") else req.anchor_image_url
+            ),
             progress=0.05,
         )
         DIRECTOR_TASKS[shot_id] = init_resp
@@ -279,6 +326,8 @@ async def generate_director_scene(
     except (state.EngineBusyError, state.MemoryAdmissionError) as be:
         logger.warning(f"Scene Director deferred: {be}")
         raise HTTPException(status_code=503, detail=str(be), headers={"Retry-After": "30"})
+    except FileNotFoundError as fnf:
+        raise HTTPException(status_code=404, detail=str(fnf))
     except ValueError as ve:
         logger.error(f"Scene Director validation error: {ve}")
         raise HTTPException(status_code=422, detail=str(ve))
@@ -406,4 +455,153 @@ async def add_audio_to_video(req: AddAudioToVideoRequest) -> AddAudioToVideoResp
     except Exception as e:
         logger.error(f"Add audio to video failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Add audio failed: {str(e)}")
+
+
+def _parse_bool_form(val: Optional[object], default: bool) -> bool:
+    if val is None:
+        return default
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+@router.post("/remix")
+async def remix_image_to_video(
+    request: Request,
+    async_mode: Optional[bool] = Query(None, alias="async"),
+):
+    """Creates a video remix from a user-supplied image and instructions.
+
+    Accepts either:
+      - `multipart/form-data` with file field `image` (or `file`) + form fields
+      - `application/json` matching `VideoRemixRequest` (`image_url` as `/images/...`,
+        local path, or base64 data URI)
+
+    Delegates to `SceneDirectorPipeline` so FIFO GPU locking, RAM admission checks
+    (`503 Retry-After: 30`), progress polling (`/v1/video/director/tasks/{task_id}`),
+    and cooperative cancellation (`/v1/video/director/tasks/{task_id}/cancel`) apply automatically.
+    """
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        upload = form.get("image") or form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(
+                status_code=422,
+                detail="Multipart request must include an 'image' (or 'file') upload field.",
+            )
+        raw_bytes = await upload.read()
+        try:
+            saved_path, public_url = save_uploaded_remix_image(
+                getattr(upload, "filename", None),
+                raw_bytes,
+            )
+        except ValueError as ve:
+            status_code = 413 if "maximum allowed size" in str(ve).lower() else 400
+            raise HTTPException(status_code=status_code, detail=str(ve))
+
+        prompt = str(form.get("prompt") or "").strip()
+        if not prompt:
+            saved_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail="Field 'prompt' is required.")
+
+        def _opt_int(key: str) -> Optional[int]:
+            v = form.get(key)
+            if v is None or str(v).strip() == "":
+                return None
+            return int(str(v).strip())
+
+        def _opt_float(key: str) -> Optional[float]:
+            v = form.get(key)
+            if v is None or str(v).strip() == "":
+                return None
+            return float(str(v).strip())
+
+        cinema_form = CinematographyConfig(
+            camera_motion=str(form.get("camera_motion") or "static").strip(),
+            shot_scale=str(form.get("shot_scale") or "medium_shot").strip(),
+            camera_angle=str(form.get("camera_angle") or "eye_level").strip(),
+            lens=str(form.get("lens") or "35mm_anamorphic").strip(),
+            lighting=str(form.get("lighting") or "cinematic_natural").strip(),
+            speed=str(form.get("speed") or "normal").strip(),
+            visual_style=(str(form.get("visual_style")).strip() if form.get("visual_style") else None) or None,
+            audio_mood=(str(form.get("audio_mood")).strip() if form.get("audio_mood") else None) or None,
+        )
+
+        try:
+            payload = VideoRemixRequest(
+                image_url=public_url,
+                prompt=prompt,
+                remix_mode=str(form.get("remix_mode") or "animate").strip().lower(),
+                model=str(form.get("model") or "dgrauet/ltx-2.5-mlx-q4").strip(),
+                anchor_model=(str(form.get("anchor_model")).strip() if form.get("anchor_model") else None) or None,
+                edit_prompt=(str(form.get("edit_prompt")).strip() if form.get("edit_prompt") else None),
+                cinematography=cinema_form,
+                resolution=(str(form.get("resolution")).strip() if form.get("resolution") else None),
+                width=_opt_int("width") or 1280,
+                height=_opt_int("height") or 704,
+                num_frames=_opt_int("num_frames") or 73,
+                fps=_opt_int("fps") or 24,
+                image_strength=_opt_float("image_strength"),
+                auto_aspect=_parse_bool_form(form.get("auto_aspect"), True),
+                native_audio=_parse_bool_form(form.get("native_audio"), True),
+                steps=_opt_int("steps"),
+                seed=_opt_int("seed"),
+                async_mode=_parse_bool_form(form.get("async_mode"), False),
+                enhance_prompt=str(form.get("enhance_prompt") or "auto").strip().lower(),
+                director_model=(str(form.get("director_model")).strip() if form.get("director_model") else None) or None,
+                custom_motion_prompt=(str(form.get("custom_motion_prompt")).strip() if form.get("custom_motion_prompt") else None) or None,
+            )
+        except (ValidationError, ValueError) as ve:
+            raise HTTPException(status_code=422, detail=str(ve))
+    else:
+        try:
+            raw_json = await request.json()
+            payload = VideoRemixRequest.model_validate(raw_json)
+        except ValidationError as ve:
+            raise HTTPException(status_code=422, detail=ve.errors())
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON request body: {exc}")
+
+        try:
+            _, public_url = resolve_input_image_path(payload.image_url)
+            if public_url:
+                payload.image_url = public_url
+        except FileNotFoundError as fnf:
+            raise HTTPException(status_code=404, detail=str(fnf))
+        except ValueError as ve:
+            status_code = 413 if "maximum allowed size" in str(ve).lower() else 400
+            raise HTTPException(status_code=status_code, detail=str(ve))
+
+    width, height = payload.width, payload.height
+    if payload.resolution and payload.resolution.lower() in RESOLUTION_PRESETS:
+        width, height = RESOLUTION_PRESETS[payload.resolution.lower()]
+
+    dir_kwargs = dict(
+        scene_prompt=payload.prompt,
+        cinematography=payload.cinematography or CinematographyConfig(),
+        video_model=payload.model,
+        anchor_image_url=payload.image_url,
+        remix_mode=payload.remix_mode,
+        image_strength=payload.image_strength,
+        edit_prompt=payload.edit_prompt,
+        auto_aspect=payload.auto_aspect,
+        skip_anchor=False,
+        native_audio=payload.native_audio,
+        audio_config=payload.audio_config,
+        width=width,
+        height=height,
+        num_frames=payload.num_frames,
+        fps=payload.fps,
+        steps=payload.steps,
+        seed=payload.seed,
+        async_mode=payload.async_mode or (async_mode is True),
+        enhance_prompt=payload.enhance_prompt,
+        director_model=payload.director_model,
+        custom_motion_prompt=payload.custom_motion_prompt,
+    )
+    if payload.anchor_model:
+        dir_kwargs["anchor_model"] = payload.anchor_model
+
+    dir_req = SceneDirectorRequest(**dir_kwargs)
+    return await generate_director_scene(dir_req, async_mode=async_mode)
 
